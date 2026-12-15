@@ -1,0 +1,23 @@
+{
+    "name": "Doris.BlenderRender.RTE",
+    "rootNamespace": "Doris.BlenderRender.RTE",
+    "references": [
+        "Doris.BlenderRender",
+        "Battlehub.RTEditor",
+        "Unity.TextMeshPro",
+        "UnityEngine.UI"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [
+        "DORIS_BLENDER_RENDER",
+        "DORIS_BATTLEHUB",
+        "UNITY_EDITOR || DEVELOPMENT_BUILD || DORIS_BLENDER_RENDER_RELEASE"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

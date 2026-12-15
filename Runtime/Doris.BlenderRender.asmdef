@@ -1,0 +1,28 @@
+{
+    "name": "Doris.BlenderRender",
+    "rootNamespace": "Doris.BlenderRender",
+    "references": [
+        "glTFast",
+        "glTFast.Export",
+        "WaveHarmonic.Crest",
+        "WaveHarmonic.Crest.Shared"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [
+        "DORIS_BLENDER_RENDER",
+        "UNITY_EDITOR || DEVELOPMENT_BUILD || DORIS_BLENDER_RENDER_RELEASE"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.waveharmonic.crest",
+            "expression": "5.0.0",
+            "define": "DORIS_CREST"
+        }
+    ],
+    "noEngineReferences": false
+}

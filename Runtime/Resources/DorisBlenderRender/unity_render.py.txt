@@ -1,0 +1,442 @@
+import json
+import math
+import os
+import sys
+import time
+
+import bmesh
+import bpy
+from mathutils import Matrix, Vector
+
+TAG = "[BlenderRender] "
+
+
+def log(msg):
+    print(TAG + msg, flush=True)
+
+
+def progress(value, msg):
+    print(f"{TAG}PROGRESS {value:.3f} {msg}", flush=True)
+
+
+def on_render_stats(*args):
+    if args and args[0]:
+        print(f"{TAG}STATS {args[0]}", flush=True)
+
+
+def u2b(d):
+    return Vector((-float(d["x"]), -float(d["z"]), float(d["y"])))
+
+
+def rgb(d):
+    return (float(d["r"]), float(d["g"]), float(d["b"]))
+
+
+def look_matrix(pos, fwd, up):
+    fwd = fwd.normalized()
+    if abs(fwd.dot(up.normalized())) > 0.999:
+        up = Vector((0.0, 1.0, 0.0)) if abs(fwd.z) > 0.9 else Vector((0.0, 0.0, 1.0))
+    right = fwd.cross(up).normalized()
+    up = right.cross(fwd).normalized()
+    rot = Matrix((right, up, -fwd)).transposed()
+    return Matrix.Translation(pos) @ rot.to_4x4()
+
+
+def try_set(obj, attr, value):
+    try:
+        setattr(obj, attr, value)
+        return True
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def apply_hull_back_color(material):
+    prefix = "__DORIS_HULL_BACK__"
+    if not material.name.startswith(prefix) or material.node_tree is None:
+        return
+    encoded, separator, name = material.name[len(prefix):].partition("_")
+    if len(encoded) != 6 or not separator:
+        return
+
+    def linear(channel):
+        srgb = int(channel, 16) / 255.0
+        return srgb / 12.92 if srgb <= 0.04045 else ((srgb + 0.055) / 1.055) ** 2.4
+
+    tree = material.node_tree
+    bsdf = next((node for node in tree.nodes if node.type == "BSDF_PRINCIPLED"), None)
+    if bsdf is None:
+        return
+    base = bsdf.inputs["Base Color"]
+    if not base.links:
+        return
+
+    geometry = tree.nodes.new("ShaderNodeNewGeometry")
+    mix = tree.nodes.new("ShaderNodeMixRGB")
+    mix.inputs[2].default_value = (*[linear(encoded[i:i + 2]) for i in (0, 2, 4)], 1.0)
+    tree.links.new(geometry.outputs["Backfacing"], mix.inputs[0])
+    tree.links.new(base.links[0].from_socket, mix.inputs[1])
+    tree.links.new(mix.outputs[0], base)
+    material.name = name
+
+
+def import_gltf(path):
+    before = set(bpy.data.objects)
+    bpy.ops.import_scene.gltf(filepath=path)
+    imported = [o for o in bpy.data.objects if o not in before]
+    for mat in bpy.data.materials:
+        try_set(mat, "use_backface_culling", False)
+        try_set(mat, "use_backface_culling_shadow", False)
+        apply_hull_back_color(mat)
+    tris = 0
+    for o in imported:
+        if o.type == "MESH":
+            tris += sum(len(p.vertices) - 2 for p in o.data.polygons)
+    return imported, tris
+
+
+def setup_camera(scene, cam_cfg, out_cfg):
+    cam_data = bpy.data.cameras.new("UnityCamera")
+    cam_obj = bpy.data.objects.new("UnityCamera", cam_data)
+    scene.collection.objects.link(cam_obj)
+    scene.camera = cam_obj
+    cam_obj.matrix_world = look_matrix(u2b(cam_cfg["position"]), u2b(cam_cfg["forward"]), u2b(cam_cfg["up"]))
+
+    w, h = int(out_cfg["width"]), int(out_cfg["height"])
+    aspect = w / h
+    cam_data.sensor_fit = "AUTO"
+    cam_data.clip_start = max(1e-4, float(cam_cfg["near"]))
+    cam_data.clip_end = max(float(cam_cfg["far"]), 50000.0)
+    if cam_cfg.get("orthographic"):
+        cam_data.type = "ORTHO"
+        cam_data.ortho_scale = 2.0 * float(cam_cfg["orthographicSize"]) * max(aspect, 1.0)
+    else:
+        cam_data.type = "PERSP"
+        tan_v = math.tan(math.radians(float(cam_cfg["fieldOfView"])) / 2.0)
+        cam_data.angle = 2.0 * math.atan(tan_v * max(aspect, 1.0))
+
+    shift = cam_cfg.get("lensShift", {"x": 0.0, "y": 0.0})
+    big = max(w, h)
+    cam_data.shift_x = float(shift["x"]) * w / big
+    cam_data.shift_y = float(shift["y"]) * h / big
+
+    scene.render.resolution_x = w
+    scene.render.resolution_y = h
+    scene.render.resolution_percentage = 100
+    return cam_obj
+
+
+def setup_lights(scene, lights):
+    for i, d in enumerate(lights):
+        kind = d["type"]
+        data = bpy.data.lights.new(d.get("name") or f"{kind}_{i}", kind)
+        data.color = rgb(d["color"])
+        data.energy = float(d["energy"])
+        try_set(data, "use_shadow", bool(d.get("shadows", True)))
+        if kind == "SUN":
+            data.angle = math.radians(0.8)
+        else:
+            data.shadow_soft_size = 0.05
+            rng = float(d.get("range", 0.0))
+            if rng > 0.0 and try_set(data, "use_custom_distance", True):
+                try_set(data, "cutoff_distance", rng)
+        if kind == "SPOT":
+            data.spot_size = math.radians(max(1.0, min(179.0, float(d["spotAngleDeg"]))))
+            data.spot_blend = max(0.0, min(1.0, float(d["spotBlend"])))
+        obj = bpy.data.objects.new(data.name, data)
+        scene.collection.objects.link(obj)
+        obj.matrix_world = look_matrix(u2b(d["position"]), u2b(d["forward"]), Vector((0.0, 0.0, 1.0)))
+    log(f"{len(lights)} lumière(s)")
+
+
+def setup_world(scene, w):
+    world = bpy.data.worlds.new("UnityWorld")
+    scene.world = world
+    if world.node_tree is None:
+        world.use_nodes = True
+    nt = world.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    bg = nt.nodes.new("ShaderNodeBackground")
+    bg.inputs["Strength"].default_value = float(w.get("strength", 1.0))
+    path = w.get("hdriPath") or ""
+    if w.get("mode") == "HDRI" and os.path.exists(path):
+        coord = nt.nodes.new("ShaderNodeTexCoord")
+        mapping = nt.nodes.new("ShaderNodeMapping")
+        mapping.inputs["Rotation"].default_value[2] = math.radians(float(w.get("rotationDeg", 0.0)))
+        env = nt.nodes.new("ShaderNodeTexEnvironment")
+        env.image = bpy.data.images.load(path)
+        nt.links.new(coord.outputs["Generated"], mapping.inputs["Vector"])
+        nt.links.new(mapping.outputs["Vector"], env.inputs["Vector"])
+        nt.links.new(env.outputs["Color"], bg.inputs["Color"])
+        log("Ciel : HDRI capturé dans Unity")
+        nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+        return
+    c = rgb(w["color"])
+    a = rgb(w.get("ambient", w["color"]))
+    bg.inputs["Color"].default_value = (c[0], c[1], c[2], 1.0)
+    amb = nt.nodes.new("ShaderNodeBackground")
+    amb.inputs["Color"].default_value = (a[0], a[1], a[2], 1.0)
+    amb.inputs["Strength"].default_value = float(w.get("strength", 1.0))
+    path_node = nt.nodes.new("ShaderNodeLightPath")
+    mix = nt.nodes.new("ShaderNodeMixShader")
+    nt.links.new(path_node.outputs["Is Camera Ray"], mix.inputs["Fac"])
+    nt.links.new(amb.outputs["Background"], mix.inputs[1])
+    nt.links.new(bg.outputs["Background"], mix.inputs[2])
+    nt.links.new(mix.outputs["Shader"], out.inputs["Surface"])
+    log(f"Ciel : couleur unie, ambiance ({a[0]:.3f}, {a[1]:.3f}, {a[2]:.3f})")
+
+
+def water_material(underwater):
+    mat = bpy.data.materials.new("UnityWater")
+    if mat.node_tree is None:
+        mat.use_nodes = True
+    bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    bsdf.inputs["Roughness"].default_value = 0.03
+    bsdf.inputs["IOR"].default_value = 1.333
+    if underwater:
+        bsdf.inputs["Base Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+        for name in ("Transmission Weight", "Transmission"):
+            if name in bsdf.inputs:
+                bsdf.inputs[name].default_value = 1.0
+                break
+        try_set(mat, "surface_render_method", "BLENDED")
+        try_set(mat, "use_screen_refraction", True)
+    else:
+        bsdf.inputs["Base Color"].default_value = (0.008, 0.04, 0.05, 1.0)
+    return mat
+
+
+def fog_light(job):
+    a = rgb(job["world"].get("ambient", job["world"]["color"]))
+    light = [a[0], a[1], a[2]]
+    for d in job.get("lights", []):
+        if d["type"] == "SUN":
+            c = rgb(d["color"])
+            e = float(d["energy"]) / math.pi
+            light = [light[i] + c[i] * e for i in range(3)]
+    return light
+
+
+def water_volume_material(sea, light):
+    mat = bpy.data.materials.new("UnityWaterVolume")
+    if mat.node_tree is None:
+        mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    ab = sea.get("absorption", {"x": 0.35, "y": 0.07, "z": 0.04})
+    sigma = [max(0.0, float(ab["x"])), max(0.0, float(ab["y"])), max(0.0, float(ab["z"]))]
+    dens = max(max(sigma), 1e-4)
+    absorb = nt.nodes.new("ShaderNodeVolumeAbsorption")
+    absorb.inputs["Color"].default_value = (1.0 - sigma[0] / dens, 1.0 - sigma[1] / dens, 1.0 - sigma[2] / dens, 1.0)
+    absorb.inputs["Density"].default_value = dens
+    sc = rgb(sea.get("scattering", {"r": 0.0, "g": 0.06, "b": 0.09}))
+    fog = [sc[i] * light[i] for i in range(3)]
+    emit_rgb = [fog[i] * sigma[i] for i in range(3)]
+    peak = max(max(emit_rgb), 1e-6)
+    emit = nt.nodes.new("ShaderNodeEmission")
+    emit.inputs["Color"].default_value = (emit_rgb[0] / peak, emit_rgb[1] / peak, emit_rgb[2] / peak, 1.0)
+    emit.inputs["Strength"].default_value = peak
+    add = nt.nodes.new("ShaderNodeAddShader")
+    nt.links.new(absorb.outputs[0], add.inputs[0])
+    nt.links.new(emit.outputs[0], add.inputs[1])
+    nt.links.new(add.outputs[0], out.inputs["Volume"])
+    log(f"Volume d'eau : absorption {sigma[0]:.3f} {sigma[1]:.3f} {sigma[2]:.3f} /m, brouillard {fog[0]:.4f} {fog[1]:.4f} {fog[2]:.4f}")
+    return mat
+
+
+def add_water_volume(scene, sea, center, level, light):
+    depth = float(sea.get("depth", 300.0))
+    half = min(float(sea["patchSize"]) * max(1, int(sea["repeat"])), 4000.0) / 2.0
+    top = level - 0.02
+    bottom = level - depth
+    verts = [(x, y, z) for z in (bottom, top) for y in (-half, half) for x in (-half, half)]
+    faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    mesh = bpy.data.meshes.new("WaterVolume")
+    mesh.from_pydata([(v[0] + center.x, v[1] + center.y, v[2]) for v in verts], [], faces)
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(mesh)
+    bm.free()
+    mesh.materials.append(water_volume_material(sea, light))
+    obj = bpy.data.objects.new("WaterVolume", mesh)
+    scene.collection.objects.link(obj)
+    for attr in ("visible_shadow", "visible_diffuse", "visible_glossy", "visible_volume_scatter"):
+        try_set(obj, attr, False)
+    try_set(scene.eevee, "volumetric_end", 400.0)
+    try_set(scene.eevee, "volumetric_tile_size", "8")
+    try_set(scene.eevee, "use_volumetric_shadows", False)
+    return obj
+
+
+def add_plane(scene, name, size, center, mat):
+    half = size / 2.0
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata([(-half, -half, 0.0), (half, -half, 0.0), (half, half, 0.0), (-half, half, 0.0)], [], [(0, 1, 2, 3)])
+    mesh.materials.append(mat)
+    obj = bpy.data.objects.new(name, mesh)
+    scene.collection.objects.link(obj)
+    obj.location = center
+    return obj
+
+
+def setup_sea(scene, sea, job):
+    mode = sea.get("mode", "NONE")
+    if mode == "NONE":
+        return
+    underwater = bool(sea.get("underwater", False))
+    mat = water_material(underwater)
+    c = u2b(sea["center"])
+    surfaces = []
+    level = float(sea["level"])
+    size = float(sea["patchSize"])
+    rep = max(1, int(sea["repeat"]))
+    extent = size * rep
+    if mode == "OCEAN":
+        mesh = bpy.data.meshes.new("Ocean")
+        mesh.materials.append(mat)
+        obj = bpy.data.objects.new("Ocean", mesh)
+        scene.collection.objects.link(obj)
+        mod = obj.modifiers.new("Ocean", "OCEAN")
+        mod.geometry_mode = "GENERATE"
+        mod.size = 1.0
+        mod.spatial_size = max(10, int(size))
+        mod.repeat_x = rep
+        mod.repeat_y = rep
+        try_set(mod, "resolution", 16)
+        try_set(mod, "viewport_resolution", 4)
+        mod.wind_velocity = max(0.5, float(sea["windSpeed"]))
+        mod.wave_direction = math.radians(float(sea["windDirectionDeg"]) + 180.0)
+        mod.wave_alignment = 0.4
+        mod.choppiness = 1.0
+        mod.use_normals = True
+        bpy.context.view_layer.update()
+        ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        corners = [Vector(v) for v in ev.bound_box]
+        mid = sum(corners, Vector()) / 8.0
+        obj.location = Vector((c.x - mid.x, c.y - mid.y, level))
+        mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
+        surfaces.append(obj)
+        log(f"Mer : océan {extent:.0f} m, vent {float(sea['windSpeed']):.1f} m/s")
+    else:
+        surfaces.append(add_plane(scene, "Sea", extent, Vector((c.x, c.y, level)), mat))
+        log("Mer : plan calme")
+    if underwater:
+        add_water_volume(scene, sea, c, level, fog_light(job))
+        log("Caméra sous l'eau : surface transparente et volume d'eau")
+    else:
+        surfaces.append(add_plane(scene, "SeaHorizon", 40000.0, Vector((c.x, c.y, level - 0.3)), mat))
+    for o in surfaces:
+        try_set(o, "visible_shadow", False)
+
+
+def enable_gpu(scene):
+    try:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+    except KeyError:
+        return "CPU"
+    for kind in ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL"):
+        if not try_set(prefs, "compute_device_type", kind):
+            continue
+        if hasattr(prefs, "refresh_devices"):
+            prefs.refresh_devices()
+        else:
+            prefs.get_devices()
+        devices = [d for d in prefs.devices if d.type == kind]
+        if devices:
+            for d in prefs.devices:
+                d.use = d.type == kind
+            scene.cycles.device = "GPU"
+            return kind
+    try_set(prefs, "compute_device_type", "NONE")
+    scene.cycles.device = "CPU"
+    return "CPU"
+
+
+def setup_engine(scene, e, out):
+    if e["name"] == "CYCLES":
+        scene.render.engine = "CYCLES"
+        device = enable_gpu(scene)
+        scene.cycles.samples = int(e["samples"])
+        scene.cycles.use_adaptive_sampling = True
+        scene.cycles.use_denoising = bool(e["denoise"])
+        try_set(scene.cycles, "denoiser", "OPENIMAGEDENOISE")
+        log(f"Moteur : Cycles ({device}), {e['samples']} échantillons")
+    else:
+        for name in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
+            if try_set(scene.render, "engine", name):
+                break
+        scene.eevee.taa_render_samples = int(e["samples"])
+        try_set(scene.eevee, "use_raytracing", bool(e["raytracing"]))
+        try_set(scene.eevee, "use_shadows", True)
+        try_set(scene.eevee, "use_gtao", True)
+        log(f"Moteur : EEVEE, {e['samples']} échantillons")
+
+    if not try_set(scene.view_settings, "view_transform", out.get("viewTransform") or "AgX"):
+        try_set(scene.view_settings, "view_transform", "Filmic")
+    try_set(scene.view_settings, "look", "None")
+    scene.view_settings.exposure = float(out.get("exposure", 0.0))
+
+    img = scene.render.image_settings
+    if out["format"] == "OPEN_EXR":
+        img.file_format = "OPEN_EXR"
+        img.color_depth = "16"
+        try_set(img, "exr_codec", "ZIP")
+    else:
+        img.file_format = "PNG"
+        img.color_depth = "8"
+    img.color_mode = "RGB"
+    scene.render.use_file_extension = False
+    scene.render.film_transparent = False
+
+
+def main():
+    argv = sys.argv
+    if "--" not in argv:
+        raise SystemExit("Usage : blender -b -P unity_render.py -- job.json")
+    with open(argv[argv.index("--") + 1], "r", encoding="utf-8") as f:
+        job = json.load(f)
+
+    t0 = time.time()
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+
+    progress(0.0, "Import de la scène dans Blender…")
+    imported, tris = import_gltf(job["gltfPath"])
+    log(f"Scène importée : {len(imported)} objets, {tris} triangles ({time.time() - t0:.1f} s)")
+
+    progress(0.6, "Préparation de la scène…")
+    setup_camera(scene, job["camera"], job["output"])
+    setup_lights(scene, job.get("lights", []))
+    setup_world(scene, job["world"])
+    setup_sea(scene, job["sea"], job)
+    setup_engine(scene, job["engine"], job["output"])
+    bpy.context.view_layer.update()
+
+    if job.get("saveBlend"):
+        try:
+            bpy.ops.file.pack_all()
+        except RuntimeError as e:
+            log(f"Empaquetage partiel : {e}")
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(job["saveBlend"]), copy=True)
+        log("Fichier .blend enregistré : " + job["saveBlend"])
+
+    progress(1.0, "Rendu…")
+    out_path = os.path.abspath(job["outputPath"])
+    scene.render.filepath = out_path
+    t1 = time.time()
+    bpy.app.handlers.render_stats.append(on_render_stats)
+    bpy.ops.render.render(write_still=True)
+    if not os.path.exists(out_path):
+        raise RuntimeError("Image non écrite : " + out_path)
+    log(f"Rendu terminé en {time.time() - t1:.1f} s ({time.time() - t0:.1f} s au total) : {out_path}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)

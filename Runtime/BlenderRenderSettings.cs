@@ -1,0 +1,117 @@
+using System;
+using System.IO;
+using UnityEngine;
+
+namespace Doris.BlenderRender
+{
+    public enum RenderEngine { Eevee, Cycles }
+    public enum RenderQuality { Preview, Standard, Final }
+    public enum ResolutionMode { ViewX1, ViewX2, Width1920, Width3840 }
+    public enum SeaMode { Ocean, Calm, None }
+    public enum SkyMode { SceneSky, SolidColor }
+    public enum ImageFormat { Png, Exr }
+
+    [Serializable]
+    public class BlenderRenderSettings
+    {
+        const string PrefsKey = "Doris.BlenderRender.Settings";
+        const int CurrentVersion = 2;
+
+        public int version = CurrentVersion;
+        public string blenderPath = "";
+        public RenderEngine engine = RenderEngine.Cycles;
+        public RenderQuality quality = RenderQuality.Standard;
+        public ResolutionMode resolution = ResolutionMode.Width1920;
+        public SeaMode sea = SeaMode.Ocean;
+        public SkyMode sky = SkyMode.SceneSky;
+        public ImageFormat format = ImageFormat.Png;
+        public bool keepBlendFile;
+        public string outputFolder = "";
+        public bool openWhenDone = true;
+
+        public bool frustumCulling = true;
+        public bool onlyLod0 = true;
+        public int terrainMaxResolution = 257;
+        public int skyResolution = 1024;
+        public float sunStrengthFactor = Mathf.PI;
+        public float pointPowerFactor = 4f * Mathf.PI * Mathf.PI;
+        public float skyStrength = 1f;
+        public float skyRotationDeg = -90f;
+        public string viewTransform = "Standard";
+        public float exposure = 0f;
+        public float oceanPatchSize = 200f;
+        public int oceanRepeat = 10;
+        public float defaultSeaLevel = 0f;
+        public Vector3 defaultAbsorption = new Vector3(0.35f, 0.07f, 0.04f);
+        public Color defaultScattering = new Color(0f, 0.06f, 0.09f, 1f);
+        public float underwaterScatterDensity = 0.04f;
+        public float underwaterDepth = 300f;
+        public int timeoutSeconds = 3600;
+        public bool keepTempFiles;
+
+        public int Samples
+        {
+            get
+            {
+                if (engine == RenderEngine.Eevee)
+                    return quality == RenderQuality.Preview ? 16 : quality == RenderQuality.Standard ? 64 : 256;
+                return quality == RenderQuality.Preview ? 32 : quality == RenderQuality.Standard ? 128 : 512;
+            }
+        }
+
+        public string ResolvedOutputFolder =>
+            string.IsNullOrWhiteSpace(outputFolder)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Renders", SafeFolderName(Application.productName))
+                : outputFolder;
+
+        static string SafeFolderName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                return "Unity";
+            foreach (var c in Path.GetInvalidFileNameChars())
+                name = name.Replace(c, '_');
+            return name.Trim();
+        }
+
+        public Vector2Int ResolveResolution(Camera cam)
+        {
+            float aspect = cam.pixelHeight > 0 ? (float)cam.pixelWidth / cam.pixelHeight : 16f / 9f;
+            int w;
+            switch (resolution)
+            {
+                case ResolutionMode.ViewX1: w = cam.pixelWidth; break;
+                case ResolutionMode.ViewX2: w = cam.pixelWidth * 2; break;
+                case ResolutionMode.Width3840: w = 3840; break;
+                default: w = 1920; break;
+            }
+            w = Mathf.Max(16, w);
+            int h = Mathf.Max(16, Mathf.RoundToInt(w / aspect));
+            return new Vector2Int(w, h);
+        }
+
+        public static BlenderRenderSettings Load()
+        {
+            var s = new BlenderRenderSettings();
+            var json = PlayerPrefs.GetString(PrefsKey, "");
+            if (!string.IsNullOrEmpty(json))
+            {
+                s.version = 1;
+                try { JsonUtility.FromJsonOverwrite(json, s); }
+                catch (Exception e) { Debug.LogWarning("[BlenderRender] " + e.Message); }
+            }
+            if (s.version < 2)
+            {
+                s.viewTransform = "Standard";
+                s.underwaterScatterDensity = 0.04f;
+            }
+            s.version = CurrentVersion;
+            return s;
+        }
+
+        public void Save()
+        {
+            PlayerPrefs.SetString(PrefsKey, JsonUtility.ToJson(this));
+            PlayerPrefs.Save();
+        }
+    }
+}
