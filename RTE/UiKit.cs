@@ -208,12 +208,30 @@ namespace Doris.BlenderRender.RTE
                 txt.textWrappingMode = TextWrappingModes.NoWrap;
                 txt.overflowMode = TextOverflowModes.Ellipsis;
             }
+            if (dd.captionText != null)
+            {
+                var caption = dd.captionText.rectTransform;
+                caption.anchorMin = Vector2.zero;
+                caption.anchorMax = Vector2.one;
+                caption.offsetMin = new Vector2(8f, 0f);
+                caption.offsetMax = new Vector2(-24f, 0f);
+                dd.captionText.margin = Vector4.zero;
+                dd.captionText.alignment = TextAlignmentOptions.MidlineLeft;
+            }
+            if (dd.itemText != null)
+            {
+                var itemText = dd.itemText.rectTransform;
+                itemText.offsetMin = new Vector2(itemText.offsetMin.x, 0f);
+                itemText.offsetMax = new Vector2(itemText.offsetMax.x, 0f);
+                dd.itemText.margin = Vector4.zero;
+                dd.itemText.alignment = TextAlignmentOptions.MidlineLeft;
+            }
             var arrowLabel = Label(go.transform, "›", FontSize + 3f, Muted, TextAlignmentOptions.Center);
             arrowLabel.rectTransform.anchorMin = new Vector2(1f, 0.5f);
             arrowLabel.rectTransform.anchorMax = new Vector2(1f, 0.5f);
-            arrowLabel.rectTransform.pivot = new Vector2(1f, 0.5f);
+            arrowLabel.rectTransform.pivot = new Vector2(0.5f, 0.5f);
             arrowLabel.rectTransform.sizeDelta = new Vector2(18f, 18f);
-            arrowLabel.rectTransform.anchoredPosition = new Vector2(-4f, 0f);
+            arrowLabel.rectTransform.anchoredPosition = new Vector2(-12f, 0f);
             arrowLabel.rectTransform.localRotation = Quaternion.Euler(0f, 0f, -90f);
 
             var item = dd.template.GetComponentInChildren<UnityEngine.UI.Toggle>(true);

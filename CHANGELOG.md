@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+- Corrigé : les listes déroulantes de la fenêtre Rendu Blender n'affichaient pas leur valeur (libellé trop bas pour la police, masqué par la troncature).
+- Flèche des listes recentrée.
+- Retrait de fichiers de cache Python publiés par erreur en 0.4.0.
+
 ## 0.4.0
 - Mer refaite côté Blender : maillage dense autour de la caméra (fin près d'elle, jusqu'à 8 km), houle et clapot superposés, creux réglé sur le vent (hauteur significative d'une mer de vent établie).
 - Nouveau shader d'eau : micro-vagues en relief, crêtes plus claires, moutons sur les crêtes hautes et raides selon le vent, rugosité qui augmente au loin.
