@@ -133,7 +133,7 @@ namespace Doris.BlenderRender.RTE
             _qualityHint = Hint(sec);
 
             sec = Section(c);
-            _resolution = UiKit.Dropdown(FieldRow(sec, "Résolution"), new[] { "" }, 0, i => _s.resolution = (ResolutionMode)i);
+            _resolution = UiKit.Dropdown(FieldRow(sec, "Résolution"), new[] { "" }, 0, i => _s.resolution = BlenderRenderSettings.ResolutionOrder[i]);
             _camera = UiKit.Dropdown(FieldRow(sec, "Caméra"), new[] { "Vue active" }, 0, _ => RefreshResolutionLabels());
 
             sec = Section(c);
@@ -296,19 +296,22 @@ namespace Doris.BlenderRender.RTE
         {
             var cam = SelectedCamera();
             var labels = new List<string>();
-            foreach (ResolutionMode mode in Enum.GetValues(typeof(ResolutionMode)))
+            foreach (var mode in BlenderRenderSettings.ResolutionOrder)
             {
                 var saved = _s.resolution;
                 _s.resolution = mode;
-                var size = cam != null ? _s.ResolveResolution(cam) : Vector2Int.zero;
+                bool known = cam != null || !BlenderRenderSettings.FollowsView(mode);
+                var size = known ? _s.ResolveResolution(cam) : Vector2Int.zero;
                 _s.resolution = saved;
                 string name = mode == ResolutionMode.ViewX1 ? "Vue ×1"
                     : mode == ResolutionMode.ViewX2 ? "Vue ×2"
-                    : mode == ResolutionMode.Width1920 ? "Full HD"
-                    : "4K";
-                labels.Add(cam != null ? $"{name} ({size.x} × {size.y})" : name);
+                    : mode == ResolutionMode.Hd720 ? "720p"
+                    : mode == ResolutionMode.Hd1080 ? "1080p Full HD"
+                    : mode == ResolutionMode.Qhd1440 ? "1440p"
+                    : "2160p 4K";
+                labels.Add(known ? $"{name} ({size.x} × {size.y})" : name);
             }
-            UiKit.SetOptions(_resolution, labels, (int)_s.resolution);
+            UiKit.SetOptions(_resolution, labels, Mathf.Max(0, Array.IndexOf(BlenderRenderSettings.ResolutionOrder, _s.resolution)));
         }
 
         Camera SelectedCamera()

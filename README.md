@@ -54,7 +54,7 @@ Les réglages sont enregistrés dans les PlayerPrefs (`Doris.BlenderRender.Setti
 | Réglage | Rôle |
 |---|---|
 | `engine`, `quality` | EEVEE (16 / 64 / 256 échantillons) ou Cycles (32 / 128 / 512), débruitage OIDN |
-| `resolution` | Vue ×1, Vue ×2, Full HD ou 4K de large ; la hauteur suit le ratio de la caméra |
+| `resolution` | Vue ×1 / Vue ×2 : cadrage exact de la vue (taille de la vue ou double) ; 720p, 1080p, 1440p, 4K : formats 16:9, champ vertical de la caméra conservé |
 | `sea`, `sky`, `format`, `keepBlendFile`, `outputFolder` | Voir la fenêtre |
 | `sunStrengthFactor` (π), `pointPowerFactor` (4π²) | Conversion des intensités Unity vers Blender (W/m² pour le soleil, W pour les lampes) |
 | `skyStrength`, `skyRotationDeg` | Intensité et rotation du ciel HDRI dans Blender |

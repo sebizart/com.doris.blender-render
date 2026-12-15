@@ -6,7 +6,7 @@ namespace Doris.BlenderRender
 {
     public enum RenderEngine { Eevee, Cycles }
     public enum RenderQuality { Preview, Standard, Final }
-    public enum ResolutionMode { ViewX1, ViewX2, Width1920, Width3840 }
+    public enum ResolutionMode { ViewX1, ViewX2, Hd1080, Uhd2160, Hd720, Qhd1440 }
     public enum SeaMode { Ocean, Calm, None }
     public enum SkyMode { SceneSky, SolidColor }
     public enum ImageFormat { Png, Exr }
@@ -21,7 +21,7 @@ namespace Doris.BlenderRender
         public string blenderPath = "";
         public RenderEngine engine = RenderEngine.Cycles;
         public RenderQuality quality = RenderQuality.Standard;
-        public ResolutionMode resolution = ResolutionMode.Width1920;
+        public ResolutionMode resolution = ResolutionMode.Hd1080;
         public SeaMode sea = SeaMode.Ocean;
         public SkyMode sky = SkyMode.SceneSky;
         public ImageFormat format = ImageFormat.Png;
@@ -73,20 +73,35 @@ namespace Doris.BlenderRender
             return name.Trim();
         }
 
+        public static readonly ResolutionMode[] ResolutionOrder =
+        {
+            ResolutionMode.ViewX1, ResolutionMode.ViewX2,
+            ResolutionMode.Hd720, ResolutionMode.Hd1080, ResolutionMode.Qhd1440, ResolutionMode.Uhd2160,
+        };
+
+        public static bool FollowsView(ResolutionMode mode) => mode == ResolutionMode.ViewX1 || mode == ResolutionMode.ViewX2;
+
         public Vector2Int ResolveResolution(Camera cam)
         {
-            float aspect = cam.pixelHeight > 0 ? (float)cam.pixelWidth / cam.pixelHeight : 16f / 9f;
-            int w;
             switch (resolution)
             {
-                case ResolutionMode.ViewX1: w = cam.pixelWidth; break;
-                case ResolutionMode.ViewX2: w = cam.pixelWidth * 2; break;
-                case ResolutionMode.Width3840: w = 3840; break;
-                default: w = 1920; break;
+                case ResolutionMode.Hd720: return new Vector2Int(1280, 720);
+                case ResolutionMode.Qhd1440: return new Vector2Int(2560, 1440);
+                case ResolutionMode.Uhd2160: return new Vector2Int(3840, 2160);
+                case ResolutionMode.Hd1080: return new Vector2Int(1920, 1080);
             }
-            w = Mathf.Max(16, w);
+            float aspect = cam.pixelHeight > 0 ? (float)cam.pixelWidth / cam.pixelHeight : 16f / 9f;
+            int w = Mathf.Max(16, resolution == ResolutionMode.ViewX2 ? cam.pixelWidth * 2 : cam.pixelWidth);
             int h = Mathf.Max(16, Mathf.RoundToInt(w / aspect));
             return new Vector2Int(w, h);
+        }
+
+        public Plane[] FrustumPlanes(Camera cam)
+        {
+            var size = ResolveResolution(cam);
+            var projection = cam.projectionMatrix;
+            projection.m00 = projection.m11 * size.y / Mathf.Max(1, size.x);
+            return GeometryUtility.CalculateFrustumPlanes(projection * cam.worldToCameraMatrix);
         }
 
         public static BlenderRenderSettings Load()

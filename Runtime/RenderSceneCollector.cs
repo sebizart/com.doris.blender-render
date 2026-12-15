@@ -35,7 +35,7 @@ namespace Doris.BlenderRender
         public static ProxyScene Collect(Camera cam, BlenderRenderSettings settings)
         {
             var scene = new ProxyScene { Root = new GameObject("__BlenderRenderProxies") { hideFlags = ProxyFlags } };
-            var planes = GeometryUtility.CalculateFrustumPlanes(cam);
+            var planes = settings.FrustumPlanes(cam);
             var excluded = settings.onlyLod0 ? CollectHigherLods() : new HashSet<Renderer>();
             var meshes = new Dictionary<(Mesh, VertexColorMode), SanitizedMesh>();
             var overridden = new Dictionary<string, Material>();

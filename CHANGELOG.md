@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2
+- Résolutions standard 16:9 : 720p, 1080p, 1440p et 4K (champ vertical de la caméra conservé), en plus de Vue ×1 et Vue ×2 qui reprennent le cadrage exact de la vue.
+- Sélection des objets à exporter calculée sur le cadrage de l'image rendue (plus d'objets manquants sur les bords en 16:9).
+
 ## 0.4.1
 - Corrigé : les listes déroulantes de la fenêtre Rendu Blender n'affichaient pas leur valeur (libellé trop bas pour la police, masqué par la troncature).
 - Flèche des listes recentrée.
