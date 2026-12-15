@@ -22,6 +22,9 @@ namespace Doris.BlenderRender.RTE
 
         Segmented _engine;
         Segmented _quality;
+        Segmented _output;
+        TMP_Text _startLabel;
+        TMP_Text _openLabel;
         TMP_Text _engineHint;
         TMP_Text _qualityHint;
         TMP_Dropdown _resolution;
@@ -61,6 +64,7 @@ namespace Doris.BlenderRender.RTE
             RefreshCameras();
             RefreshBlender();
             RefreshHints();
+            RefreshOutput();
         }
 
         void OnDestroy()
@@ -150,9 +154,14 @@ namespace Doris.BlenderRender.RTE
             _exposure = UiKit.Dropdown(FieldRow(sec, "Exposition"), new[] { "-1 EV", "0 EV", "+1 EV", "+2 EV", "+3 EV" }, ExposureIndex(_s.exposure), i => _s.exposure = ExposureSteps[i]);
 
             sec = Section(c);
+            UiKit.Label(sec, "Sortie", UiKit.SmallFont, UiKit.Muted);
+            _output = new Segmented(FieldRow(sec, "Fichiers"), new[] { "Image", ".blend", "Les deux" }, (int)_s.output, i =>
+            {
+                _s.output = (OutputMode)i;
+                RefreshOutput();
+            });
             _format = UiKit.Dropdown(FieldRow(sec, "Format"), new[] { "PNG", "EXR" }, (int)_s.format, i => _s.format = (ImageFormat)i);
-            UiKit.Toggle(sec, "Conserver le fichier .blend", _s.keepBlendFile, v => _s.keepBlendFile = v);
-            UiKit.Toggle(sec, "Ouvrir l'image à la fin", _s.openWhenDone, v => _s.openWhenDone = v);
+            UiKit.Toggle(sec, "Ouvrir le résultat à la fin", _s.openWhenDone, v => _s.openWhenDone = v);
             _folder = UiKit.Input(FieldRow(sec, "Dossier"), _s.outputFolder, _s.ResolvedOutputFolder, v => _s.outputFolder = v.Trim());
 
             sec = Section(c, false);
@@ -171,7 +180,7 @@ namespace Doris.BlenderRender.RTE
             });
 
             _idleGroup = UiKit.Column(sec, "Idle", 0, 0f).gameObject;
-            UiKit.Button(_idleGroup.transform, "Lancer le rendu", StartRender, UiKit.Accent, 30f);
+            _startLabel = UiKit.Button(_idleGroup.transform, "Lancer le rendu", StartRender, UiKit.Accent, 30f).GetComponentInChildren<TMP_Text>();
 
             _runGroup = UiKit.Column(sec, "Running", 0, 6f).gameObject;
             var progressRow = UiKit.Row(_runGroup.transform, "ProgressRow", 8f, 18f);
@@ -189,7 +198,8 @@ namespace Doris.BlenderRender.RTE
             UiKit.Layout(_resultText, 32f);
             var resultButtons = UiKit.Row(_resultGroup.transform, "ResultButtons", 6f, 24f);
             resultButtons.childForceExpandWidth = true;
-            _openImage = UiKit.Button(resultButtons.transform, "Ouvrir l'image", () => OpenPath(_lastOutput), UiKit.Control);
+            _openImage = UiKit.Button(resultButtons.transform, "Ouvrir l'image", () => OpenResult(_lastOutput), UiKit.Control);
+            _openLabel = _openImage.GetComponentInChildren<TMP_Text>();
             UiKit.Layout(_openImage, -1f, 1f);
             var openFolder = UiKit.Button(resultButtons.transform, "Ouvrir le dossier", () => OpenPath(_lastOutput != null ? Path.GetDirectoryName(_lastOutput) : _s.ResolvedOutputFolder), UiKit.Control);
             UiKit.Layout(openFolder, -1f, 1f);
@@ -198,6 +208,7 @@ namespace Doris.BlenderRender.RTE
             RefreshCameras();
             RefreshBlender();
             RefreshHints();
+            RefreshOutput();
         }
 
         static int ExposureIndex(float ev)
@@ -251,6 +262,14 @@ namespace Doris.BlenderRender.RTE
             _seaHint.gameObject.SetActive(_s.sea != SeaMode.None);
             float last = PlayerPrefs.GetFloat(LastDurationKey + _s.engine + _s.quality, -1f);
             _duration.text = last > 0f ? $"Dernier rendu : {FormatSeconds(last)}" : "";
+        }
+
+        void RefreshOutput()
+        {
+            _output.Select((int)_s.output);
+            _format.interactable = _s.RendersImage;
+            _format.captionText.alpha = _s.RendersImage ? 1f : 0.4f;
+            _startLabel.text = _s.RendersImage ? "Lancer le rendu" : "Exporter le .blend";
         }
 
         void RefreshBlender()
@@ -353,6 +372,7 @@ namespace Doris.BlenderRender.RTE
 
             var engine = _s.engine;
             var quality = _s.quality;
+            bool rendered = _s.RendersImage;
             var result = await _renderer.RenderAsync(cam, _s);
             if (this == null)
                 return;
@@ -362,13 +382,19 @@ namespace Doris.BlenderRender.RTE
             if (result.success)
             {
                 _lastOutput = result.outputPath;
-                PlayerPrefs.SetFloat(LastDurationKey + engine + quality, result.seconds);
-                PlayerPrefs.Save();
+                if (rendered)
+                {
+                    PlayerPrefs.SetFloat(LastDurationKey + engine + quality, result.seconds);
+                    PlayerPrefs.Save();
+                }
                 var warn = result.warnings.Count > 0 ? $" · {result.warnings.Count} avertissement(s) dans la console" : "";
-                ShowResult($"Terminé en {FormatSeconds(result.seconds)} : {Path.GetFileName(result.outputPath)}{warn}", UiKit.Success, true);
+                var files = Path.GetFileName(result.outputPath);
+                if (rendered && result.blendPath != null)
+                    files += " + .blend";
+                ShowResult($"Terminé en {FormatSeconds(result.seconds)} : {files}{warn}", UiKit.Success, true);
                 RefreshHints();
                 if (_s.openWhenDone)
-                    OpenPath(result.outputPath);
+                    OpenResult(result.outputPath);
             }
             else if (result.cancelled)
             {
@@ -390,6 +416,34 @@ namespace Doris.BlenderRender.RTE
             _resultText.text = text;
             _resultText.color = color;
             _openImage.interactable = canOpen && _lastOutput != null;
+            _openLabel.text = IsBlend(_lastOutput) ? "Ouvrir dans Blender" : "Ouvrir l'image";
+        }
+
+        static bool IsBlend(string path) =>
+            !string.IsNullOrEmpty(path) && string.Equals(Path.GetExtension(path), ".blend", StringComparison.OrdinalIgnoreCase);
+
+        void OpenResult(string path)
+        {
+            if (!IsBlend(path) || _blenderExe == null || !File.Exists(path))
+            {
+                OpenPath(path);
+                return;
+            }
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = _blenderExe,
+                    Arguments = "\"" + path + "\"",
+                    UseShellExecute = false,
+                    WorkingDirectory = Path.GetDirectoryName(path),
+                });
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[BlenderRender] " + e.Message);
+                OpenPath(path);
+            }
         }
 
         static void OpenPath(string path)

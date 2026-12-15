@@ -667,6 +667,8 @@ def main():
     setup_sea(scene, job["sea"], job)
     setup_engine(scene, job["engine"], job["output"])
     bpy.context.view_layer.update()
+    out_path = os.path.abspath(job["outputPath"])
+    scene.render.filepath = out_path
 
     if job.get("saveBlend"):
         try:
@@ -676,9 +678,12 @@ def main():
         bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(job["saveBlend"]), copy=True)
         log("Fichier .blend enregistré : " + job["saveBlend"])
 
+    if not job.get("renderImage", True):
+        progress(1.0, "Fichier .blend enregistré")
+        log(f"Export terminé en {time.time() - t0:.1f} s, sans rendu d'image")
+        return
+
     progress(1.0, "Rendu…")
-    out_path = os.path.abspath(job["outputPath"])
-    scene.render.filepath = out_path
     t1 = time.time()
     bpy.app.handlers.render_stats.append(on_render_stats)
     bpy.ops.render.render(write_still=True)

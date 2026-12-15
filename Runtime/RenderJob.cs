@@ -11,6 +11,7 @@ namespace Doris.BlenderRender
         public string gltfPath;
         public string outputPath;
         public string saveBlend;
+        public bool renderImage = true;
         public CameraDesc camera = new CameraDesc();
         public OutputDesc output = new OutputDesc();
         public EngineDesc engine = new EngineDesc();

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.3
+- Choix de sortie dans la fenêtre : Image, .blend ou les deux. En mode .blend, la scène est préparée et enregistrée sans rendu d'image.
+- Le .blend enregistré garde le chemin de l'image comme chemin de sortie.
+- « Ouvrir le résultat » ouvre le .blend dans Blender quand seul le .blend est produit.
+- L'ancienne case « Conserver le fichier .blend » est reprise automatiquement (cochée → Les deux).
+
 ## 0.4.2
 - Résolutions standard 16:9 : 720p, 1080p, 1440p et 4K (champ vertical de la caméra conservé), en plus de Vue ×1 et Vue ×2 qui reprennent le cadrage exact de la vue.
 - Sélection des objets à exporter calculée sur le cadrage de l'image rendue (plus d'objets manquants sur les bords en 16:9).

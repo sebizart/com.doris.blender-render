@@ -10,12 +10,13 @@ namespace Doris.BlenderRender
     public enum SeaMode { Ocean, Calm, None }
     public enum SkyMode { SceneSky, SolidColor }
     public enum ImageFormat { Png, Exr }
+    public enum OutputMode { Image, Blend, Both }
 
     [Serializable]
     public class BlenderRenderSettings
     {
         const string PrefsKey = "Doris.BlenderRender.Settings";
-        const int CurrentVersion = 2;
+        const int CurrentVersion = 3;
 
         public int version = CurrentVersion;
         public string blenderPath = "";
@@ -25,6 +26,7 @@ namespace Doris.BlenderRender
         public SeaMode sea = SeaMode.Ocean;
         public SkyMode sky = SkyMode.SceneSky;
         public ImageFormat format = ImageFormat.Png;
+        public OutputMode output = OutputMode.Image;
         public bool keepBlendFile;
         public string outputFolder = "";
         public bool openWhenDone = true;
@@ -119,12 +121,18 @@ namespace Doris.BlenderRender
                 s.viewTransform = "Standard";
                 s.underwaterScatterDensity = 0.04f;
             }
+            if (s.version < 3)
+                s.output = s.keepBlendFile ? OutputMode.Both : OutputMode.Image;
             s.version = CurrentVersion;
             return s;
         }
 
+        public bool RendersImage => output != OutputMode.Blend;
+        public bool SavesBlend => output != OutputMode.Image;
+
         public void Save()
         {
+            keepBlendFile = SavesBlend;
             PlayerPrefs.SetString(PrefsKey, JsonUtility.ToJson(this));
             PlayerPrefs.Save();
         }

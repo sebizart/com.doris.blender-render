@@ -8,7 +8,7 @@ Unity (thread principal)              Unity (thread de fond)      Blender -b (pr
 objets visibles (frustum, LOD0,   →   scene.glb (glTFast :     →  import glTF (Principled BSDF)
 skinned, terrains en maillage)        maillages, matériaux,       caméra, soleil, lampes
 caméra, lumières, état de mer     →   textures) + job.json        ciel HDRI, mer (océan Blender)
-ciel capturé en cubemap           →   sky.exr                     EEVEE ou Cycles → PNG / EXR (+ .blend)
+ciel capturé en cubemap           →   sky.exr                     EEVEE ou Cycles → PNG / EXR et/ou .blend
 ```
 
 ## Installation dans un autre projet
@@ -55,7 +55,7 @@ Les réglages sont enregistrés dans les PlayerPrefs (`Doris.BlenderRender.Setti
 |---|---|
 | `engine`, `quality` | EEVEE (16 / 64 / 256 échantillons) ou Cycles (32 / 128 / 512), débruitage OIDN |
 | `resolution` | Vue ×1 / Vue ×2 : cadrage exact de la vue (taille de la vue ou double) ; 720p, 1080p, 1440p, 4K : formats 16:9, champ vertical de la caméra conservé |
-| `sea`, `sky`, `format`, `keepBlendFile`, `outputFolder` | Voir la fenêtre |
+| `sea`, `sky`, `format`, `output`, `outputFolder` | Voir la fenêtre ; `output` : `Image`, `Blend` ou `Both` |
 | `sunStrengthFactor` (π), `pointPowerFactor` (4π²) | Conversion des intensités Unity vers Blender (W/m² pour le soleil, W pour les lampes) |
 | `skyStrength`, `skyRotationDeg` | Intensité et rotation du ciel HDRI dans Blender |
 | `terrainMaxResolution` | Résolution maximale des terrains convertis en maillage (257 par défaut) |

@@ -107,7 +107,8 @@ namespace Doris.BlenderRender
                 {
                     gltfPath = gltfPath,
                     outputPath = result.outputPath,
-                    saveBlend = s.keepBlendFile ? Path.ChangeExtension(result.outputPath, ".blend") : "",
+                    saveBlend = s.SavesBlend ? Path.ChangeExtension(result.outputPath, ".blend") : "",
+                    renderImage = s.RendersImage,
                     camera = RenderEnvironmentCollector.DescribeCamera(cam),
                     output = new RenderJob.OutputDesc
                     {
@@ -145,14 +146,16 @@ namespace Doris.BlenderRender
                 SetProgress(0.25f, "Démarrage de Blender…");
                 var (exitCode, log) = await RunBlender(blender, scriptPath, jobPath, s, token);
                 result.log = log;
-                if (exitCode != 0 || !File.Exists(result.outputPath))
+                result.blendPath = string.IsNullOrEmpty(job.saveBlend) ? null : job.saveBlend;
+                if (!job.renderImage)
+                    result.outputPath = result.blendPath;
+                if (exitCode != 0 || !File.Exists(result.outputPath) || (result.blendPath != null && !File.Exists(result.blendPath)))
                     return Fail(result, $"Blender a échoué (code {exitCode}).\n{Tail(log, 40)}");
 
                 result.success = true;
-                result.blendPath = string.IsNullOrEmpty(job.saveBlend) ? null : job.saveBlend;
                 result.seconds = (float)sw.Elapsed.TotalSeconds;
                 SetProgress(1f, $"Terminé en {result.seconds:0} s");
-                Debug.Log($"{Tag}Rendu terminé en {result.seconds:0.0} s : {result.outputPath}");
+                Debug.Log($"{Tag}{(job.renderImage ? "Rendu" : "Export .blend")} terminé en {result.seconds:0.0} s : {result.outputPath}");
                 return result;
             }
             catch (OperationCanceledException)
