@@ -186,23 +186,173 @@ def setup_world(scene, w):
     log(f"Ciel : couleur unie, ambiance ({a[0]:.3f}, {a[1]:.3f}, {a[2]:.3f})")
 
 
-def water_material(underwater):
+GRAVITY = 9.81
+
+
+def peak_wavelength(wind):
+    return 0.832 * wind * wind
+
+
+def wave_amplitude(wind):
+    return max(0.15, 0.0107 * wind * wind)
+
+
+def whitecap_threshold(wind):
+    from statistics import NormalDist
+    coverage = min(0.12, 2.5 * 3.84e-6 * wind ** 3.41)
+    if coverage < 1e-4:
+        return None
+    sigma = max(0.04, significant_height(wind) / 4.0)
+    return sigma * NormalDist().inv_cdf(1.0 - coverage), sigma
+
+
+def socket(node, *names):
+    for name in names:
+        if name in node.inputs:
+            return node.inputs[name]
+    return None
+
+
+def math_node(nt, op, a, b=None, clamp=False):
+    n = nt.nodes.new("ShaderNodeMath")
+    n.operation = op
+    n.use_clamp = clamp
+    for i, v in enumerate((a, b)):
+        if v is None:
+            continue
+        if isinstance(v, (int, float)):
+            n.inputs[i].default_value = float(v)
+        else:
+            nt.links.new(v, n.inputs[i])
+    return n.outputs[0]
+
+
+def map_range(nt, value, from_min, from_max, to_min=0.0, to_max=1.0, smooth=False):
+    n = nt.nodes.new("ShaderNodeMapRange")
+    if smooth:
+        n.interpolation_type = "SMOOTHSTEP"
+    n.clamp = True
+    nt.links.new(value, n.inputs["Value"])
+    n.inputs["From Min"].default_value = from_min
+    n.inputs["From Max"].default_value = from_max
+    n.inputs["To Min"].default_value = to_min
+    n.inputs["To Max"].default_value = to_max
+    return n.outputs["Result"]
+
+
+def noise(nt, vector, scale, detail, roughness):
+    n = nt.nodes.new("ShaderNodeTexNoise")
+    try_set(n, "noise_dimensions", "3D")
+    nt.links.new(vector, n.inputs["Vector"])
+    n.inputs["Scale"].default_value = scale
+    n.inputs["Detail"].default_value = detail
+    n.inputs["Roughness"].default_value = roughness
+    return n.outputs["Fac"]
+
+
+def mix_color(nt, factor, a, b):
+    n = nt.nodes.new("ShaderNodeMix")
+    n.data_type = "RGBA"
+    nt.links.new(factor, n.inputs["Factor"])
+    for sock, v in ((n.inputs[6], a), (n.inputs[7], b)):
+        if isinstance(v, tuple):
+            sock.default_value = (*v, 1.0)
+        else:
+            nt.links.new(v, sock)
+    return n.outputs[2]
+
+
+def water_colors(sea):
+    sc = rgb(sea.get("scattering", {"r": 0.0, "g": 0.06, "b": 0.09}))
+    if max(sc) <= 1e-4:
+        sc = (0.0, 0.06, 0.09)
+    deep = tuple(min(0.1, max(0.002, c * 0.18)) for c in sc)
+    crest = tuple(min(0.3, c * 0.9 + 0.004) for c in sc)
+    return deep, crest
+
+
+def water_material(sea, underwater, displaced=True):
     mat = bpy.data.materials.new("UnityWater")
     if mat.node_tree is None:
         mat.use_nodes = True
-    bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
-    bsdf.inputs["Roughness"].default_value = 0.03
+    nt = mat.node_tree
+    out = next(n for n in nt.nodes if n.type == "OUTPUT_MATERIAL")
+    bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
     bsdf.inputs["IOR"].default_value = 1.333
+    wind = max(0.5, float(sea.get("windSpeed", 5.0)))
+    amplitude = wave_amplitude(wind)
+
+    coords = nt.nodes.new("ShaderNodeTexCoord").outputs["Object"]
+    mapping = nt.nodes.new("ShaderNodeMapping")
+    mapping.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(float(sea.get("windDirectionDeg", 0.0))))
+    mapping.inputs["Scale"].default_value = (0.45, 1.0, 1.0)
+    nt.links.new(coords, mapping.inputs["Vector"])
+    stretched = mapping.outputs["Vector"]
+
+    view = nt.nodes.new("ShaderNodeCameraData").outputs["View Distance"]
+    near = map_range(nt, view, 15.0, 220.0, 1.0, 0.0, smooth=True)
+    far = map_range(nt, view, 150.0, 2500.0, 0.0, 1.0, smooth=True)
+
+    ripple = math_node(nt, "SUBTRACT", noise(nt, stretched, 0.9, 6.0, 0.55), 0.5)
+    chop = math_node(nt, "SUBTRACT", noise(nt, stretched, 4.5, 4.0, 0.5), 0.5)
+    micro = math_node(nt, "ADD",
+                      math_node(nt, "MULTIPLY", ripple, 0.025 + 0.006 * wind),
+                      math_node(nt, "MULTIPLY", chop, 0.006 + 0.0012 * wind))
+    height = math_node(nt, "MULTIPLY", micro, near)
+
+    if displaced:
+        disp = nt.nodes.new("ShaderNodeDisplacement")
+        disp.inputs["Midlevel"].default_value = 0.0
+        disp.inputs["Scale"].default_value = 1.0
+        nt.links.new(height, disp.inputs["Height"])
+        nt.links.new(disp.outputs["Displacement"], out.inputs["Displacement"])
+        try_set(mat, "displacement_method", "BOTH")
+        try_set(mat, "max_vertex_displacement", 0.2 + 0.02 * wind)
+    else:
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.inputs["Distance"].default_value = 1.0
+        nt.links.new(height, bump.inputs["Height"])
+        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+
     if underwater:
         bsdf.inputs["Base Color"].default_value = (1.0, 1.0, 1.0, 1.0)
-        for name in ("Transmission Weight", "Transmission"):
-            if name in bsdf.inputs:
-                bsdf.inputs[name].default_value = 1.0
-                break
+        bsdf.inputs["Roughness"].default_value = 0.03
+        transmission = socket(bsdf, "Transmission Weight", "Transmission")
+        if transmission is not None:
+            transmission.default_value = 1.0
         try_set(mat, "surface_render_method", "BLENDED")
         try_set(mat, "use_screen_refraction", True)
+        return mat
+
+    deep, crest = water_colors(sea)
+    z = nt.nodes.new("ShaderNodeSeparateXYZ")
+    nt.links.new(coords, z.inputs[0])
+    crest_factor = math_node(nt, "POWER", map_range(nt, z.outputs["Z"], -amplitude * 0.3, amplitude * 1.2), 1.6)
+    crest_factor = math_node(nt, "MULTIPLY", crest_factor, math_node(nt, "SUBTRACT", 1.0, far))
+    water = mix_color(nt, crest_factor, deep, crest)
+
+    threshold = whitecap_threshold(wind) if displaced else None
+    if threshold is not None:
+        start, sigma = threshold
+        breakup = map_range(nt, noise(nt, stretched, 2.5, 6.0, 0.6), 0.38, 0.8, smooth=True)
+        normal = nt.nodes.new("ShaderNodeSeparateXYZ")
+        nt.links.new(nt.nodes.new("ShaderNodeNewGeometry").outputs["Normal"], normal.inputs[0])
+        steep = map_range(nt, normal.outputs["Z"], 0.985, 0.88, smooth=True)
+        foam = map_range(nt, z.outputs["Z"], start, start + sigma * 0.8, smooth=True)
+        foam = math_node(nt, "MULTIPLY", foam, math_node(nt, "ADD", math_node(nt, "MULTIPLY", steep, 0.9), 0.1))
+        foam = math_node(nt, "MULTIPLY", foam, breakup)
+        foam = math_node(nt, "MULTIPLY", foam, math_node(nt, "SUBTRACT", 1.0, far), clamp=True)
     else:
-        bsdf.inputs["Base Color"].default_value = (0.008, 0.04, 0.05, 1.0)
+        foam = math_node(nt, "MULTIPLY", 0.0, 0.0)
+    color = mix_color(nt, math_node(nt, "MULTIPLY", foam, 0.85), water, (0.72, 0.76, 0.78))
+    nt.links.new(color, bsdf.inputs["Base Color"])
+
+    roughness = math_node(nt, "ADD", 0.025, math_node(nt, "MULTIPLY", far, 0.09))
+    roughness = math_node(nt, "ADD", roughness, math_node(nt, "MULTIPLY", foam, 0.5), clamp=True)
+    nt.links.new(roughness, bsdf.inputs["Roughness"])
+    specular = socket(bsdf, "Specular IOR Level", "Specular")
+    if specular is not None:
+        nt.links.new(math_node(nt, "SUBTRACT", 0.5, math_node(nt, "MULTIPLY", foam, 0.4)), specular)
     return mat
 
 
@@ -281,52 +431,156 @@ def add_plane(scene, name, size, center, mat):
     return obj
 
 
+OCEAN_SEGMENTS = 1024
+OCEAN_RADIUS = 8000.0
+
+
+def radial_sea_mesh(name, center, inner, radius, segments):
+    import numpy as np
+    step = 2.0 * math.pi / segments
+    rings = max(2, int(math.ceil(math.log(radius / inner) / math.log1p(step))) + 1)
+    radii = inner * np.power(1.0 + step, np.arange(rings, dtype=np.float64))
+    angles = np.arange(segments, dtype=np.float64) * step
+    verts = np.zeros((rings * segments + 1, 3), dtype=np.float32)
+    verts[0, 0], verts[0, 1] = center.x, center.y
+    verts[1:, 0] = (radii[:, None] * np.cos(angles)[None, :]).ravel() + center.x
+    verts[1:, 1] = (radii[:, None] * np.sin(angles)[None, :]).ravel() + center.y
+
+    ring = np.arange(rings - 1)[:, None] * segments + 1
+    seg = np.arange(segments)[None, :]
+    nxt = (seg + 1) % segments
+    quads = np.stack([ring + seg, ring + segments + seg, ring + segments + nxt, ring + nxt], axis=-1).reshape(-1, 4)
+    fan = np.stack([np.zeros(segments, dtype=np.int64), 1 + np.arange(segments), 1 + (np.arange(segments) + 1) % segments], axis=-1)
+
+    loops = np.concatenate([quads.ravel(), fan.ravel()]).astype(np.int32)
+    starts = np.concatenate([np.arange(len(quads)) * 4, len(quads) * 4 + np.arange(segments) * 3]).astype(np.int32)
+    totals = np.concatenate([np.full(len(quads), 4), np.full(segments, 3)]).astype(np.int32)
+
+    mesh = bpy.data.meshes.new(name)
+    mesh.vertices.add(len(verts))
+    mesh.vertices.foreach_set("co", verts.ravel())
+    mesh.loops.add(len(loops))
+    mesh.loops.foreach_set("vertex_index", loops)
+    mesh.polygons.add(len(starts))
+    mesh.polygons.foreach_set("loop_start", starts)
+    try:
+        mesh.polygons.foreach_set("loop_total", totals)
+    except (AttributeError, TypeError, RuntimeError):
+        pass
+    mesh.update(calc_edges=True)
+    mesh.polygons.foreach_set("use_smooth", np.ones(len(starts), dtype=bool))
+    return mesh, rings
+
+
+def significant_height(wind):
+    return 0.21 * wind * wind / GRAVITY
+
+
+def measure_significant_height(obj, center, tile):
+    import numpy as np
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    depsgraph.update()
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    try:
+        co = np.zeros(len(mesh.vertices) * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        near = np.hypot(co[:, 0] - center.x, co[:, 1] - center.y) < tile
+        z = co[near, 2]
+        return float(4.0 * z.std()) if len(z) > 100 else 0.0
+    finally:
+        evaluated.to_mesh_clear()
+
+
+CHOP_TILE = 60.0
+CHOP_WIND = 11.0
+
+
+def ocean_band(obj, name, tile, resolution, wind, direction, alignment, choppiness):
+    mod = obj.modifiers.new(name, "OCEAN")
+    mod.geometry_mode = "DISPLACE"
+    mod.size = 1.0
+    mod.spatial_size = int(round(tile))
+    try_set(mod, "resolution", resolution)
+    try_set(mod, "viewport_resolution", resolution)
+    try_set(mod, "spectrum", "PHILLIPS")
+    mod.wind_velocity = wind
+    mod.wave_direction = direction
+    mod.wave_alignment = alignment
+    try_set(mod, "damping", 0.5)
+    mod.choppiness = choppiness
+    mod.use_normals = True
+    return mod
+
+
+def add_ocean(scene, sea, mat, center, level, cycles):
+    wind = max(0.5, float(sea["windSpeed"]))
+    cam = scene.camera
+    height = abs(cam.matrix_world.translation.z - level) if cam else 10.0
+    inner = min(2.0, max(0.05, height * 0.01))
+    mesh, rings = radial_sea_mesh("Ocean", center, inner, OCEAN_RADIUS, OCEAN_SEGMENTS)
+    mesh.materials.append(mat)
+    obj = bpy.data.objects.new("Ocean", mesh)
+    scene.collection.objects.link(obj)
+    obj.location = Vector((0.0, 0.0, level))
+
+    direction = math.radians(float(sea["windDirectionDeg"]) + 180.0)
+    tile = min(1500.0, max(float(sea["patchSize"]), 4.0 * peak_wavelength(wind), 40.0))
+    target = significant_height(wind)
+    swell = ocean_band(obj, "Ocean", tile, 24, wind, direction, 0.35, 1.0)
+    chop = ocean_band(obj, "Chop", CHOP_TILE, 22, min(wind, CHOP_WIND), direction + 0.35, 0.15, 0.9)
+    chop.show_render = chop.show_viewport = False
+    measured = measure_significant_height(obj, center, tile)
+    if measured > 1e-3:
+        swell.wave_scale = min(8.0, max(0.1, target / measured))
+    swell.show_render = swell.show_viewport = False
+    chop.show_render = chop.show_viewport = True
+    chop_target = min(1.0, 0.08 + 0.12 * target)
+    measured = measure_significant_height(obj, center, CHOP_TILE)
+    if measured > 1e-3:
+        chop.wave_scale = min(4.0, max(0.05, chop_target / measured))
+    swell.show_render = swell.show_viewport = True
+
+    if cycles:
+        sub = obj.modifiers.new("Tessellation", "SUBSURF")
+        sub.subdivision_type = "SIMPLE"
+        sub.levels = 0
+        sub.render_levels = 1
+        try_set(sub, "use_adaptive_subdivision", True)
+        try_set(sub, "adaptive_space", "PIXEL")
+        try_set(sub, "adaptive_pixel_size", 1.5)
+        try_set(scene.cycles, "max_subdivisions", 6)
+        try_set(scene.cycles, "offscreen_dicing_scale", 8.0)
+    log(f"Mer : océan {len(mesh.vertices)} sommets ({rings} anneaux jusqu'à {OCEAN_RADIUS:.0f} m), "
+        f"houle {tile:.0f} m, creux {target:.1f} m (x{swell.wave_scale:.2f}), clapot {chop_target:.2f} m, vent {wind:.1f} m/s" + (", tessellation adaptative" if cycles else ""))
+    return obj
+
+
 def setup_sea(scene, sea, job):
     mode = sea.get("mode", "NONE")
     if mode == "NONE":
         return
     underwater = bool(sea.get("underwater", False))
-    mat = water_material(underwater)
+    cycles = job.get("engine", {}).get("name") == "CYCLES"
     c = u2b(sea["center"])
     surfaces = []
     level = float(sea["level"])
-    size = float(sea["patchSize"])
-    rep = max(1, int(sea["repeat"]))
-    extent = size * rep
+    extent = float(sea["patchSize"]) * max(1, int(sea["repeat"]))
     if mode == "OCEAN":
-        mesh = bpy.data.meshes.new("Ocean")
-        mesh.materials.append(mat)
-        obj = bpy.data.objects.new("Ocean", mesh)
-        scene.collection.objects.link(obj)
-        mod = obj.modifiers.new("Ocean", "OCEAN")
-        mod.geometry_mode = "GENERATE"
-        mod.size = 1.0
-        mod.spatial_size = max(10, int(size))
-        mod.repeat_x = rep
-        mod.repeat_y = rep
-        try_set(mod, "resolution", 16)
-        try_set(mod, "viewport_resolution", 4)
-        mod.wind_velocity = max(0.5, float(sea["windSpeed"]))
-        mod.wave_direction = math.radians(float(sea["windDirectionDeg"]) + 180.0)
-        mod.wave_alignment = 0.4
-        mod.choppiness = 1.0
-        mod.use_normals = True
-        bpy.context.view_layer.update()
-        ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
-        corners = [Vector(v) for v in ev.bound_box]
-        mid = sum(corners, Vector()) / 8.0
-        obj.location = Vector((c.x - mid.x, c.y - mid.y, level))
-        mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
-        surfaces.append(obj)
-        log(f"Mer : océan {extent:.0f} m, vent {float(sea['windSpeed']):.1f} m/s")
+        mat = water_material(sea, underwater)
+        surfaces.append(add_ocean(scene, sea, mat, c, level, cycles))
     else:
+        mat = water_material(sea, underwater, displaced=False)
         surfaces.append(add_plane(scene, "Sea", extent, Vector((c.x, c.y, level)), mat))
         log("Mer : plan calme")
     if underwater:
         add_water_volume(scene, sea, c, level, fog_light(job))
         log("Caméra sous l'eau : surface transparente et volume d'eau")
     else:
-        surfaces.append(add_plane(scene, "SeaHorizon", 40000.0, Vector((c.x, c.y, level - 0.3)), mat))
+        horizon = mat if mode != "OCEAN" else water_material(sea, False, displaced=False)
+        drop = 0.3 if mode != "OCEAN" else wave_amplitude(max(0.5, float(sea["windSpeed"]))) * 1.5
+        surfaces.append(add_plane(scene, "SeaHorizon", 60000.0, Vector((c.x, c.y, level - drop)), horizon))
     for o in surfaces:
         try_set(o, "visible_shadow", False)
 

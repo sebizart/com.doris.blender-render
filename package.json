@@ -1,6 +1,6 @@
 {
   "name": "com.doris.blender-render",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "displayName": "Doris Blender Render",
   "description": "Rendu EEVEE / Cycles de la vue d'une caméra Unity via Blender lancé en arrière-plan.",
   "unity": "6000.0",

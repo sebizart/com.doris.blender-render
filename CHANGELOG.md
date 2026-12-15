@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+- Mer refaite côté Blender : maillage dense autour de la caméra (fin près d'elle, jusqu'à 8 km), houle et clapot superposés, creux réglé sur le vent (hauteur significative d'une mer de vent établie).
+- Nouveau shader d'eau : micro-vagues en relief, crêtes plus claires, moutons sur les crêtes hautes et raides selon le vent, rugosité qui augmente au loin.
+- Cycles : tessellation adaptative de la surface.
+- Vue sous l'eau : la surface vue de dessous garde les vagues.
+
 ## 0.3.0
 - Coque NI_Hull : couleur de base cuite dans une texture dans l'éditeur, couleur de la face arrière conservée dans Blender.
 - Option « Inclure dans les builds release » du Plugin Manager (symbole `DORIS_BLENDER_RENDER_RELEASE`).

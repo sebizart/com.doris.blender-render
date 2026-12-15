@@ -7,7 +7,7 @@ Unity (thread principal)              Unity (thread de fond)      Blender -b (pr
 ────────────────────────────          ──────────────────────      ────────────────────────────────────
 objets visibles (frustum, LOD0,   →   scene.glb (glTFast :     →  import glTF (Principled BSDF)
 skinned, terrains en maillage)        maillages, matériaux,       caméra, soleil, lampes
-caméra, lumières, état de mer     →   textures) + job.json        ciel HDRI, mer (modificateur Ocean)
+caméra, lumières, état de mer     →   textures) + job.json        ciel HDRI, mer (océan Blender)
 ciel capturé en cubemap           →   sky.exr                     EEVEE ou Cycles → PNG / EXR (+ .blend)
 ```
 
@@ -38,7 +38,11 @@ if (!result.success) Debug.LogError(result.error);
 ## Mer
 
 * Avec **Crest 5** dans le projet (détecté automatiquement par `versionDefines`), le niveau de la mer, la vitesse et la direction du vent sont lus sur `WaterRenderer.Instance`. Les maillages de Crest sont exclus de l'export.
-* Côté Blender, la mer est recréée avec le modificateur **Ocean** (tuiles de `oceanPatchSize` m répétées `oceanRepeat` fois autour de la caméra) et prolongée jusqu'à l'horizon par un plan.
+* Côté Blender, la mer est recréée par le plugin (les vagues de Crest ne sont pas transférées) :
+  * maillage polaire centré sous la caméra, de plus en plus dense en s'approchant d'elle, jusqu'à 8 km, puis un plan jusqu'à l'horizon ;
+  * deux modificateurs **Ocean** en déplacement : la houle (tuile d'au moins `oceanPatchSize` m, agrandie avec le vent) et un clapot court de 60 m ; leur hauteur est mesurée puis réglée sur le creux attendu pour le vent ;
+  * shader d'eau : micro-vagues en relief qui s'estompent au loin, crêtes plus claires, moutons sur les crêtes hautes et raides dont la surface suit le vent ;
+  * en Cycles, tessellation adaptative de la surface.
 * Caméra sous le niveau de la mer : la surface devient transparente (réfraction) et un volume d'eau est ajouté sous la surface. Son absorption (`_Crest_Absorption`, en m⁻¹) et sa diffusion (`_Crest_Scattering`) sont lues sur le matériau de surface Crest, sinon `defaultAbsorption` / `defaultScattering`. Densité de diffusion : `underwaterScatterDensity`.
 * La surface de la mer ne projette pas d'ombre : le soleil éclaire le fond, atténué par le volume d'eau.
 * Autre système d'eau : implémenter `ISeaStateProvider` et l'enregistrer avec `SeaStateProviders.Register(...)`.
