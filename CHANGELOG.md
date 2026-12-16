@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.4
+- Matériaux procéduraux NI (« NI/Hull Procedural », « NI/Crane Procedural ») recréés en nœuds dans Blender, sans bake : peinture et ligne de flottaison, marquages (UV2), usure, rouille, coulures, coulures sous les trous, salissures, relief et normal map de détail (triplanaire, cylindrique ou UV).
+- Fonctionne en build : seuls les paramètres du matériau, ses textures et les trous du renderer sont exportés avec le rendu.
+- Les textures utilitaires (bruit, masques, détail…) ne sont plus prises pour la couleur de base des shaders inconnus.
+
 ## 0.4.3
 - Choix de sortie dans la fenêtre : Image, .blend ou les deux. En mode .blend, la scène est préparée et enregistrée sans rendu d'image.
 - Le .blend enregistré garde le chemin de l'image comme chemin de sortie.

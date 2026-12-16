@@ -75,7 +75,7 @@ Les réglages sont enregistrés dans les PlayerPrefs (`Doris.BlenderRender.Setti
 
 ## Limites
 
-* Matériaux : URP Lit est converti fidèlement (couleur, métal, rugosité, normal map, émission, transparence). Les shaders Shader Graph ou personnalisés sont approximés par glTFast.
+* Matériaux : URP Lit est converti fidèlement (couleur, métal, rugosité, normal map, émission, transparence). Les shaders procéduraux NI (« NI/Hull Procedural », « NI/Crane Procedural ») sont recréés en nœuds dans Blender, en éditeur comme en build. Les autres shaders Shader Graph ou personnalisés sont approximés par glTFast.
 * Terrains : convertis en maillage avec la première couche de texture seulement.
 * Non exportés : particules, lignes, décalques, objets en static batching (avertissement dans la console), déformations faites sur GPU.
 * Blender doit être installé sur la machine ; il est lancé comme programme séparé (licence GPL non transmise au projet).

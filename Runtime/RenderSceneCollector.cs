@@ -13,6 +13,7 @@ namespace Doris.BlenderRender
         public long TriangleCount;
         public readonly List<string> Warnings = new List<string>();
         internal readonly List<Object> Temporaries = new List<Object>();
+        internal readonly NiProceduralMaterials Procedural = new NiProceduralMaterials();
 
         public void Dispose()
         {
@@ -331,7 +332,7 @@ namespace Doris.BlenderRender
             var mode = VertexColorMode.None;
             foreach (var m in r.sharedMaterials)
             {
-                var v = ShaderTraits.VertexColors(m);
+                var v = NiProceduralMaterials.IsProcedural(m) ? VertexColorMode.Linearize : ShaderTraits.VertexColors(m);
                 if (v > mode)
                     mode = v;
             }
@@ -403,7 +404,9 @@ namespace Doris.BlenderRender
             var resolved = ResolveBlocks(r, scene, cache);
             var result = new Material[resolved.Length];
             for (int i = 0; i < resolved.Length; i++)
-                result[i] = MaterialTranslator.Translate(resolved[i], scene.Temporaries, translated);
+                result[i] = NiProceduralMaterials.IsProcedural(resolved[i])
+                    ? scene.Procedural.Placeholder(resolved[i], r, scene.Temporaries)
+                    : MaterialTranslator.Translate(resolved[i], scene.Temporaries, translated);
             return result;
         }
 

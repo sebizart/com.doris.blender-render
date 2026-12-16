@@ -256,6 +256,25 @@ namespace Doris.BlenderRender
             return null;
         }
 
+        static readonly string[] UtilityTextureWords = { "normal", "bump", "noise", "mask", "detail", "height", "occlusion", "metallic", "rough", "flow", "parallax", "marking" };
+
+        static bool IsUtilityTexture(string name)
+        {
+            foreach (var word in UtilityTextureWords)
+                if (name.IndexOf(word, System.StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            return false;
+        }
+
+        internal static Material CreateFlat(string name, Color color)
+        {
+            var t = Current();
+            var shader = Shader.Find(t.Shader);
+            var mat = new Material(shader) { name = name, hideFlags = HideFlags.HideAndDontSave };
+            mat.SetColor(t.Color, color);
+            return mat;
+        }
+
         static Texture FirstTexture(Material m, out string found)
         {
             var s = m.shader;
@@ -264,7 +283,7 @@ namespace Doris.BlenderRender
                 if (s.GetPropertyType(i) != ShaderPropertyType.Texture || s.GetPropertyTextureDimension(i) != TextureDimension.Tex2D)
                     continue;
                 var name = s.GetPropertyName(i);
-                if (name.IndexOf("normal", System.StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf("bump", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                if (IsUtilityTexture(name))
                     continue;
                 var tex = m.GetTexture(s.GetPropertyNameId(i));
                 if (tex != null)

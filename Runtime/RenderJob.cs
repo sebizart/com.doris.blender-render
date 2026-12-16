@@ -18,6 +18,51 @@ namespace Doris.BlenderRender
         public WorldDesc world = new WorldDesc();
         public SeaDesc sea = new SeaDesc();
         public List<LightDesc> lights = new List<LightDesc>();
+        public List<ProceduralDesc> procedural = new List<ProceduralDesc>();
+
+        [Serializable]
+        public class ProceduralDesc
+        {
+            public string name;
+            public string source;
+            public bool waterline;
+            public List<string> keywords = new List<string>();
+            public List<NamedFloat> floats = new List<NamedFloat>();
+            public List<NamedColor> colors = new List<NamedColor>();
+            public List<NamedVector> vectors = new List<NamedVector>();
+            public List<NamedTexture> textures = new List<NamedTexture>();
+            public List<Vector4> holes = new List<Vector4>();
+            public Vector3 holeScale;
+        }
+
+        [Serializable]
+        public class NamedFloat
+        {
+            public string name;
+            public float value;
+        }
+
+        [Serializable]
+        public class NamedColor
+        {
+            public string name;
+            public Color value;
+        }
+
+        [Serializable]
+        public class NamedVector
+        {
+            public string name;
+            public Vector4 value;
+        }
+
+        [Serializable]
+        public class NamedTexture
+        {
+            public string name;
+            public string path;
+            public bool srgb;
+        }
 
         [Serializable]
         public class CameraDesc

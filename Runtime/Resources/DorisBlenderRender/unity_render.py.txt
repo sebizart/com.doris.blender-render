@@ -645,6 +645,782 @@ def setup_engine(scene, e, out):
     scene.render.film_transparent = False
 
 
+NIPROC_PREFIX = "__DORIS_NIPROC__"
+
+
+class ShaderGraph:
+    FOLD = {
+        "ADD": lambda a, b, c: a + b,
+        "SUBTRACT": lambda a, b, c: a - b,
+        "MULTIPLY": lambda a, b, c: a * b,
+        "DIVIDE": lambda a, b, c: a / b if b != 0 else 0.0,
+        "MINIMUM": lambda a, b, c: min(a, b),
+        "MAXIMUM": lambda a, b, c: max(a, b),
+        "POWER": lambda a, b, c: a ** b if a > 0 else (0.0 if b > 0 else 1.0),
+        "ABSOLUTE": lambda a, b, c: abs(a),
+        "FLOOR": lambda a, b, c: math.floor(a),
+        "FRACT": lambda a, b, c: a - math.floor(a),
+        "SINE": lambda a, b, c: math.sin(a),
+        "SQRT": lambda a, b, c: math.sqrt(max(a, 0.0)),
+        "ARCTAN2": lambda a, b, c: math.atan2(a, b),
+        "LESS_THAN": lambda a, b, c: 1.0 if a < b else 0.0,
+        "MULTIPLY_ADD": lambda a, b, c: a * b + c,
+    }
+
+    def __init__(self, nt):
+        self.nt = nt
+        self.separated = {}
+
+    @staticmethod
+    def const(v):
+        return isinstance(v, (int, float))
+
+    def link(self, sock, v):
+        if self.const(v):
+            sock.default_value = float(v)
+        else:
+            self.nt.links.new(v, sock)
+
+    def op(self, operation, a, b=None, c=None, clamp=False):
+        args = [x for x in (a, b, c) if x is not None]
+        if all(self.const(x) for x in args):
+            r = self.FOLD[operation](float(a), float(b) if b is not None else 0.0, float(c) if c is not None else 0.0)
+            return min(max(r, 0.0), 1.0) if clamp else r
+        n = self.nt.nodes.new("ShaderNodeMath")
+        n.operation = operation
+        n.use_clamp = clamp
+        for i, v in enumerate((a, b, c)):
+            if v is not None:
+                self.link(n.inputs[i], v)
+        return n.outputs[0]
+
+    def add(self, a, b):
+        if self.const(b) and b == 0:
+            return a
+        if self.const(a) and a == 0:
+            return b
+        return self.op("ADD", a, b)
+
+    def sub(self, a, b):
+        if self.const(b) and b == 0:
+            return a
+        return self.op("SUBTRACT", a, b)
+
+    def mul(self, a, b):
+        if (self.const(a) and a == 0) or (self.const(b) and b == 0):
+            return 0.0
+        if self.const(b) and b == 1:
+            return a
+        if self.const(a) and a == 1:
+            return b
+        return self.op("MULTIPLY", a, b)
+
+    def div(self, a, b):
+        if self.const(b) and b == 1:
+            return a
+        if self.const(a) and a == 0:
+            return 0.0
+        return self.op("DIVIDE", a, b)
+
+    def mn(self, a, b):
+        return self.op("MINIMUM", a, b)
+
+    def mx(self, a, b):
+        return self.op("MAXIMUM", a, b)
+
+    def pw(self, a, b):
+        if self.const(b) and b == 1:
+            return a
+        return self.op("POWER", a, b)
+
+    def ab(self, a):
+        return self.op("ABSOLUTE", a)
+
+    def floor(self, a):
+        return self.op("FLOOR", a)
+
+    def fract(self, a):
+        return self.op("FRACT", a)
+
+    def sin(self, a):
+        return self.op("SINE", a)
+
+    def sqrt(self, a):
+        return self.op("SQRT", a)
+
+    def atan2(self, y, x):
+        return self.op("ARCTAN2", y, x)
+
+    def sat(self, a):
+        if self.const(a):
+            return min(max(float(a), 0.0), 1.0)
+        return self.op("ADD", a, 0.0, clamp=True)
+
+    def lerp(self, a, b, t):
+        if self.const(t) and t == 0:
+            return a
+        if self.const(t) and t == 1:
+            return b
+        return self.add(a, self.mul(self.sub(b, a), t))
+
+    def step(self, edge, x):
+        return self.sub(1.0, self.op("LESS_THAN", x, edge))
+
+    def smooth(self, e0, e1, x):
+        if self.const(e0) and self.const(e1) and self.const(x):
+            if e1 == e0:
+                return 1.0 if x >= e1 else 0.0
+            t = min(max((x - e0) / (e1 - e0), 0.0), 1.0)
+            return t * t * (3.0 - 2.0 * t)
+        n = self.nt.nodes.new("ShaderNodeMapRange")
+        n.interpolation_type = "SMOOTHSTEP"
+        n.clamp = True
+        self.link(n.inputs[0], x)
+        self.link(n.inputs[1], e0)
+        self.link(n.inputs[2], e1)
+        n.inputs[3].default_value = 0.0
+        n.inputs[4].default_value = 1.0
+        return n.outputs[0]
+
+    def dot(self, a, b):
+        r = 0.0
+        for x, y in zip(a, b):
+            r = self.add(r, self.mul(x, y))
+        return r
+
+    def normalize(self, v):
+        inv = self.div(1.0, self.sqrt(self.mx(self.dot(v, v), 1e-12)))
+        return tuple(self.mul(x, inv) for x in v)
+
+    def combine(self, v):
+        n = self.nt.nodes.new("ShaderNodeCombineXYZ")
+        for i, x in enumerate(v):
+            self.link(n.inputs[i], x)
+        return n.outputs[0]
+
+    def separate(self, vec):
+        key = vec.as_pointer() if hasattr(vec, "as_pointer") else id(vec)
+        if key not in self.separated:
+            n = self.nt.nodes.new("ShaderNodeSeparateXYZ")
+            self.nt.links.new(vec, n.inputs[0])
+            self.separated[key] = (n.outputs[0], n.outputs[1], n.outputs[2])
+        return self.separated[key]
+
+    def vec_op(self, operation, a, b=None, scale=None):
+        n = self.nt.nodes.new("ShaderNodeVectorMath")
+        n.operation = operation
+        for i, v in enumerate((a, b)):
+            if v is None:
+                continue
+            if isinstance(v, tuple):
+                n.inputs[i].default_value = v
+            else:
+                self.nt.links.new(v, n.inputs[i])
+        if scale is not None:
+            self.link(n.inputs["Scale"], scale)
+        return n.outputs[0]
+
+    def mix(self, a, b, f, blend="MIX"):
+        if blend == "MIX" and self.const(f) and f == 0:
+            return a
+        if blend == "MIX" and self.const(f) and f == 1:
+            return b
+        if isinstance(a, tuple) and isinstance(b, tuple) and self.const(f):
+            if blend == "MULTIPLY":
+                return tuple(x * (1.0 - f + f * y) for x, y in zip(a, b))
+            return tuple(x + (y - x) * f for x, y in zip(a, b))
+        n = self.nt.nodes.new("ShaderNodeMix")
+        n.data_type = "RGBA"
+        n.blend_type = blend
+        n.clamp_factor = True
+        n.clamp_result = False
+        self.link(n.inputs[0], f)
+        for sock, v in ((n.inputs[6], a), (n.inputs[7], b)):
+            if isinstance(v, tuple):
+                sock.default_value = (v[0], v[1], v[2], 1.0)
+            else:
+                self.nt.links.new(v, sock)
+        return n.outputs[2]
+
+    def cmul(self, a, b):
+        return self.mix(a, b, 1.0, "MULTIPLY")
+
+    def cscale(self, a, s):
+        if isinstance(a, tuple) and self.const(s):
+            return tuple(x * s for x in a)
+        return self.vec_op("SCALE", a, scale=s)
+
+
+class NiProcedural:
+    def __init__(self, material, desc, color_layer, uv1_layer, pixel_angle):
+        self.pixel_angle = pixel_angle
+        self.mat = material
+        self.desc = desc
+        self.F = {f["name"]: float(f["value"]) for f in desc.get("floats", [])}
+        self.C = {}
+        for c in desc.get("colors", []):
+            v = c["value"]
+            self.C[c["name"]] = (float(v["r"]), float(v["g"]), float(v["b"]), float(v["a"]))
+        self.V = {}
+        for c in desc.get("vectors", []):
+            v = c["value"]
+            self.V[c["name"]] = (float(v["x"]), float(v["y"]), float(v["z"]), float(v["w"]))
+        self.K = set(desc.get("keywords", []))
+        self.T = {t["name"]: t for t in desc.get("textures", [])}
+        self.color_layer = color_layer
+        self.uv1_layer = uv1_layer
+        self.images = {}
+
+    def f(self, name, default=0.0):
+        return self.F.get(name, default)
+
+    def rgb(self, name, default=(1.0, 1.0, 1.0, 1.0)):
+        return self.C.get(name, default)[:3]
+
+    def image(self, name):
+        t = self.T.get(name)
+        if t is None or not t.get("path") or not os.path.exists(t["path"]):
+            return None
+        img = bpy.data.images.load(t["path"], check_existing=True)
+        try:
+            img.colorspace_settings.name = "sRGB" if t.get("srgb") else "Non-Color"
+        except TypeError:
+            pass
+        img.alpha_mode = "CHANNEL_PACKED"
+        return img
+
+    def sample(self, img, u, v):
+        g = self.g
+        n = g.nt.nodes.new("ShaderNodeTexImage")
+        n.image = img
+        n.interpolation = "Linear"
+        n.extension = "REPEAT"
+        g.nt.links.new(g.combine((u, v, 0.0)), n.inputs["Vector"])
+        return n.outputs["Color"], n.outputs["Alpha"]
+
+    def tri(self, p, n):
+        g = self.g
+        sharp = self.f("_TriplanarSharpness", 6.0)
+        w = [g.pw(g.ab(x), sharp) for x in n]
+        total = g.mx(g.add(g.add(w[0], w[1]), w[2]), 1e-4)
+        w = tuple(g.div(x, total) for x in w)
+        return {
+            "uvX": (p[1], p[2]),
+            "uvY": (g.add(p[0], 0.37), g.add(p[2], 0.61)),
+            "uvZ": (g.add(p[0], 0.71), g.add(p[1], 0.13)),
+            "w": w,
+        }
+
+    def offset_tri(self, t, h, v):
+        g = self.g
+        return {
+            "uvX": (g.add(t["uvX"][0], h), g.add(t["uvX"][1], v)),
+            "uvY": (g.add(t["uvY"][0], h), g.add(t["uvY"][1], v)),
+            "uvZ": (g.add(t["uvZ"][0], h), g.add(t["uvZ"][1], h)),
+            "w": t["w"],
+        }
+
+    def sample_tri(self, img, t, scale):
+        g = self.g
+        if img is None:
+            return {"r": 0.5, "g": 0.5, "b": 0.5, "a": 0.5}
+        rgb = None
+        alpha = 0.0
+        for key, w in (("uvX", t["w"][0]), ("uvY", t["w"][1]), ("uvZ", t["w"][2])):
+            col, a = self.sample(img, g.mul(t[key][0], scale), g.mul(t[key][1], scale))
+            scaled = g.vec_op("SCALE", col, scale=w)
+            rgb = scaled if rgb is None else g.vec_op("ADD", rgb, scaled)
+            alpha = g.add(alpha, g.mul(a, w))
+        r, gg, b = g.separate(rgb)
+        return {"r": r, "g": gg, "b": b, "a": alpha}
+
+    def layer(self, img, t, tiling, h, v, base, scale):
+        if abs(h) + abs(v) + abs(tiling - 1.0) < 1e-6:
+            return base
+        return self.sample_tri(img, self.offset_tri(t, h, v), scale * tiling)
+
+    def coverage(self, noise, amount, softness):
+        g = self.g
+        return g.sat(g.div(g.sub(g.add(noise, g.mul(amount, g.add(1.0, softness))), 1.0), softness))
+
+    def object_scale(self):
+        g = self.g
+        if self.f("_UseObjectScale", 1.0) < 0.5:
+            return (1.0, 1.0, 1.0)
+        result = []
+        for axis in ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0)):
+            n = g.nt.nodes.new("ShaderNodeVectorTransform")
+            n.vector_type = "VECTOR"
+            n.convert_from = "OBJECT"
+            n.convert_to = "WORLD"
+            n.inputs["Vector"].default_value = axis
+            length = g.nt.nodes.new("ShaderNodeVectorMath")
+            length.operation = "LENGTH"
+            g.nt.links.new(n.outputs["Vector"], length.inputs[0])
+            result.append(length.outputs["Value"])
+        return tuple(result)
+
+    def up_axis(self):
+        a = self.f("_UpAxis", 1.0)
+        s = -1.0 if a > 2.5 else 1.0
+        i = a - 3.0 if a > 2.5 else a
+        step = lambda e, x: 1.0 if x >= e else 0.0
+        return (s * (1.0 - step(0.5, i)), s * (step(0.5, i) - step(1.5, i)), s * step(1.5, i))
+
+    def build(self):
+        nt = self.mat.node_tree
+        nt.nodes.clear()
+        g = self.g = ShaderGraph(nt)
+        F = self.f
+
+        noise_img = self.image("_NoiseTex")
+        marking_img = self.image("_MarkingTex")
+        detail_img = self.image("_DetailNormalMap")
+
+        coords = nt.nodes.new("ShaderNodeTexCoord")
+        bx, by, bz = g.separate(coords.outputs["Object"])
+        nx, ny, nz = g.separate(coords.outputs["Normal"])
+        pos_u = (g.mul(bx, -1.0), bz, g.mul(by, -1.0))
+        nrm_u = (g.mul(nx, -1.0), nz, g.mul(ny, -1.0))
+
+        scale = self.object_scale()
+        up = self.up_axis()
+        ax = (abs(up[2]), abs(up[0]), abs(up[1]))
+        bxv = (abs(up[1]), abs(up[2]), abs(up[0]))
+        self.frame = (ax, bxv, up)
+        pM = tuple(g.mul(x, s) for x, s in zip(pos_u, scale))
+        nM = tuple(g.div(x, s) for x, s in zip(nrm_u, scale))
+        p = (g.dot(pM, ax), g.dot(pM, bxv), g.dot(pM, up))
+        n = g.normalize((g.dot(nM, ax), g.dot(nM, bxv), g.dot(nM, up)))
+        waterline = bool(self.desc.get("waterline", True))
+
+        h = g.sub(p[2], F("_WaterlineHeight"))
+        t = self.tri(p, n)
+        noise_scale = F("_NoiseScale", 0.35) * F("_GlobalTiling", 1.0)
+        noise = self.sample_tri(noise_img, t, noise_scale)
+        wear_noise = self.layer(noise_img, t, F("_WearTiling", 1.0), F("_WearOffsetH"), F("_WearOffsetV"), noise, noise_scale)["g"]
+        rust_noise = self.layer(noise_img, t, F("_RustTiling", 1.0), F("_RustOffsetH"), F("_RustOffsetV"), noise, noise_scale)["r"]
+        foul_sample = {"r": 0.5, "a": 0.5}
+        if "_NI_FOULING" in self.K and waterline:
+            foul_sample = self.layer(noise_img, t, F("_FoulingTiling", 1.0), F("_FoulingOffsetH"), F("_FoulingOffsetV"), noise, noise_scale)
+        macro = self.sample_tri(noise_img, self.offset_tri(t, F("_MacroOffsetH"), F("_MacroOffsetV")), noise_scale * F("_MacroScale", 0.17))["r"]
+        h = g.add(h, g.mul(g.mul(g.sub(noise["a"], 0.5), 2.0), F("_EdgeJitter")))
+
+        if waterline:
+            soft = max(F("_EdgeSoftness", 0.01), 1e-4)
+            above = g.smooth(-soft, soft, h)
+            width = F("_BootTopWidth", 0.4)
+            boot = g.mul(g.mul(above, g.sub(1.0, g.smooth(width - soft, width + soft, h))), min(max(width / soft, 0.0), 1.0))
+        else:
+            above = 1.0
+            boot = 0.0
+
+        if self.color_layer:
+            vc_node = nt.nodes.new("ShaderNodeVertexColor")
+            vc_node.layer_name = self.color_layer
+            vc = g.mix((1.0, 1.0, 1.0), vc_node.outputs["Color"], F("_VertexColorStrength", 1.0))
+        else:
+            vc = (1.0, 1.0, 1.0)
+        topside = g.cmul(self.rgb("_HullColor"), vc)
+        albedo = g.mix(self.rgb("_AntifoulingColor", (0.32, 0.05, 0.03, 1.0)), g.mix(topside, self.rgb("_BootTopColor", (0.03, 0.03, 0.03, 1.0)), boot), above)
+        smoothness = g.mul(g.lerp(F("_AntifoulingSmoothness", 0.25), F("_PaintSmoothness", 0.5), above), g.sub(1.0, g.mul(F("_SmoothnessVariation", 0.35), noise["a"])))
+        metallic = 0.0
+        bare = 0.0
+        rust = 0.0
+        height = 0.0
+
+        if "_NI_MARKING" in self.K and marking_img is not None:
+            uvmap = nt.nodes.new("ShaderNodeUVMap")
+            if self.uv1_layer:
+                uvmap.uv_map = self.uv1_layer
+            mark = nt.nodes.new("ShaderNodeTexImage")
+            mark.image = marking_img
+            mark.interpolation = "Linear"
+            mark.extension = "REPEAT"
+            nt.links.new(uvmap.outputs["UV"], mark.inputs["Vector"])
+            mark_color = self.C.get("_MarkingColor", (1.0, 1.0, 1.0, 1.0))
+            mark_alpha = g.mul(mark.outputs["Alpha"], mark_color[3])
+            mark_alpha = g.mul(mark_alpha, g.sub(1.0, self.coverage(wear_noise, F("_MarkingWear"), 0.15)))
+            albedo = g.mix(albedo, g.cmul(mark.outputs["Color"], mark_color[:3]), mark_alpha)
+
+        macro_gain = g.add(0.5, macro)
+
+        if "_NI_WEAR" in self.K:
+            wear_amount = g.sat(g.mul(F("_WearAmount", 0.2), macro_gain))
+            wear = g.mul(self.coverage(wear_noise, wear_amount, F("_WearSoftness", 0.06)), F("_WearOpacity", 1.0))
+            bare = g.mul(self.coverage(wear_noise, g.mul(wear_amount, F("_BareMetalRatio", 0.4)), F("_WearSoftness", 0.06) * 0.6), F("_WearOpacity", 1.0))
+            albedo = g.mix(albedo, self.rgb("_PrimerColor"), wear)
+            albedo = g.mix(albedo, self.rgb("_BareMetalColor"), bare)
+            smoothness = g.lerp(smoothness, 0.3, wear)
+            smoothness = g.lerp(smoothness, F("_MetalSmoothness", 0.55), bare)
+            metallic = bare
+            height = g.sub(height, g.mul(wear, 0.5))
+
+        if "_NI_RUST" in self.K:
+            if waterline:
+                splash = g.sub(1.0, g.sat(g.div(g.ab(h), max(F("_SplashZoneHeight", 1.0), 1e-3))))
+            else:
+                splash = 0.0
+            rust_amount = g.sat(g.mul(g.mul(F("_RustAmount", 0.12), g.add(1.0, g.mul(F("_SplashZoneBoost", 1.5), splash))), macro_gain))
+            stain = g.mul(self.coverage(rust_noise, g.sat(g.mul(rust_amount, 1.0 + F("_RustStainSpread", 0.8))), F("_RustSoftness", 0.15) * 2.0 + 0.1), F("_RustStainOpacity", 0.35))
+            rust = g.mx(self.coverage(rust_noise, rust_amount, F("_RustSoftness", 0.15)), g.mul(bare, F("_RustOnBareMetal", 0.7)))
+            rust_color = g.mix(self.rgb("_RustColorA"), self.rgb("_RustColorB"), noise["a"])
+            albedo = g.mix(albedo, g.cscale(g.cmul(albedo, self.rgb("_RustColorB")), 1.6), stain)
+            albedo = g.mix(albedo, rust_color, rust)
+            smoothness = g.lerp(smoothness, F("_RustSmoothness", 0.12), rust)
+            metallic = g.mul(metallic, g.sub(1.0, rust))
+            height = g.add(height, rust)
+
+        if "_NI_STREAKS" in self.K:
+            side = g.sat(g.sub(1.0, g.mul(g.ab(n[2]), 1.5)))
+            lines = self.streak_lines(noise_img, p, t["w"])
+            streak = g.mul(self.streaks(p, t["w"], g.sat(g.mul(F("_StreakCoverage", 0.3), macro_gain))), F("_StreakOpacity", 0.5))
+            holes = self.hole_streaks(p)
+            if holes is not None:
+                streak = g.mx(streak, g.mul(holes, F("_HoleStreakOpacity", 0.7)))
+            streak = g.mul(streak, g.lerp(1.0, g.sat(g.mul(lines, 1.6)), F("_StreakAmount", 0.7) * 0.7))
+            streak = g.mul(streak, g.mul(side, above))
+            albedo = g.mix(albedo, self.rgb("_StreakColor"), streak)
+            smoothness = g.lerp(smoothness, F("_StreakSmoothness", 0.12), streak)
+            metallic = g.mul(metallic, g.sub(1.0, streak))
+
+        if "_NI_FOULING" in self.K and waterline:
+            below = g.sub(1.0, above)
+            depth_fade = g.sat(g.add(1.0, g.div(h, max(F("_FoulingDepth", 0.6), 1e-3))))
+            foul_noise = g.add(g.mul(foul_sample["r"], 0.5), g.mul(foul_sample["a"], 0.5))
+            foul = g.mul(below, self.coverage(foul_noise, g.mul(F("_FoulingAmount", 0.5), depth_fade), 0.2))
+            albedo = g.mix(albedo, self.rgb("_FoulingColor"), foul)
+            smoothness = g.lerp(smoothness, F("_FoulingSmoothness", 0.35), foul)
+            metallic = g.mul(metallic, g.sub(1.0, foul))
+            height = g.add(height, g.mul(foul, 0.3))
+
+        normal_world = None
+        if "_NI_DETAIL_NORMAL" in self.K and detail_img is not None:
+            mode = F("_DetailNormalProjection", 0.0)
+            if mode > 1.5:
+                normal_world = self.uv_normal(detail_img)
+            else:
+                nf = self.cylindrical_normal(detail_img, p, n, t["w"][2]) if mode > 0.5 else self.triplanar_normal(detail_img, t, n)
+                normal_world = self.frame_to_world(nf, scale)
+
+        geometry = nt.nodes.new("ShaderNodeNewGeometry")
+        back = geometry.outputs["Backfacing"]
+        albedo = g.mix(albedo, self.rgb("_BackfaceColor", (0.0, 0.0, 0.0, 1.0)), back)
+        smoothness = g.mul(smoothness, g.sub(1.0, back))
+        metallic = g.mul(metallic, g.sub(1.0, back))
+
+        bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        nt.links.new(bsdf.outputs[0], out.inputs["Surface"])
+        if isinstance(albedo, tuple):
+            bsdf.inputs["Base Color"].default_value = (albedo[0], albedo[1], albedo[2], 1.0)
+        else:
+            nt.links.new(albedo, bsdf.inputs["Base Color"])
+        g.link(bsdf.inputs["Metallic"], metallic)
+        g.link(bsdf.inputs["Roughness"], g.sub(1.0, g.sat(smoothness)))
+
+        bump_height = g.mul(height, F("_BumpStrength", 1.0) * 0.002)
+        if not g.const(bump_height):
+            bump = nt.nodes.new("ShaderNodeBump")
+            bump.inputs["Strength"].default_value = 1.0
+            bump.inputs["Distance"].default_value = 1.0
+            g.link(bump.inputs["Height"], bump_height)
+            if normal_world is not None:
+                nt.links.new(normal_world, bump.inputs["Normal"])
+            normal_world = bump.outputs["Normal"]
+        if normal_world is not None:
+            nt.links.new(normal_world, bsdf.inputs["Normal"])
+        try_set(self.mat, "use_backface_culling", False)
+
+    def unpack(self, img, u, v):
+        g = self.g
+        col, _ = self.sample(img, u, v)
+        r, gg, _ = g.separate(col)
+        k = self.f("_DetailNormalStrength", 1.0)
+        x = g.mul(g.sub(g.mul(r, 2.0), 1.0), k)
+        y = g.mul(g.sub(g.mul(gg, 2.0), 1.0), k)
+        z = g.sqrt(g.sub(1.0, g.sat(g.add(g.mul(x, x), g.mul(y, y)))))
+        return x, y, z
+
+    def triplanar_normal(self, img, t, n):
+        g = self.g
+        F = self.f
+        s = F("_DetailNormalTiling", 1.0) * F("_GlobalTiling", 1.0)
+        oh, ov = F("_DetailNormalOffsetH"), F("_DetailNormalOffsetV")
+        vr = F("_DetailNormalVerticalRatio", 1.0)
+        def side(uv):
+            return g.mul(g.mul(g.add(uv[0], oh), 1.0), s), g.mul(g.mul(g.add(uv[1], ov), vr), s)
+        tx = self.unpack(img, *side(t["uvX"]))
+        ty = self.unpack(img, *side(t["uvY"]))
+        tz = self.unpack(img, g.mul(g.add(t["uvZ"][0], oh), s), g.mul(g.add(t["uvZ"][1], oh), s))
+        cx = (g.mul(g.ab(tx[2]), n[0]), g.add(tx[0], n[1]), g.add(tx[1], n[2]))
+        cy = (g.add(ty[0], n[0]), g.mul(g.ab(ty[2]), n[1]), g.add(ty[1], n[2]))
+        cz = (g.add(tz[0], n[0]), g.add(tz[1], n[1]), g.mul(g.ab(tz[2]), n[2]))
+        w = t["w"]
+        total = tuple(g.add(g.add(g.mul(a, w[0]), g.mul(b, w[1])), g.mul(c, w[2])) for a, b, c in zip(cx, cy, cz))
+        return g.normalize(total)
+
+    def cylindrical_normal(self, img, p, n, top_weight):
+        g = self.g
+        F = self.f
+        ax, bxv, up = self.frame
+        center = self.V.get("_DetailNormalCylinderCenter", (0.0, 0.0, 0.0, 0.0))
+        c_frame = (sum(a * b for a, b in zip(center[:3], ax)), sum(a * b for a, b in zip(center[:3], bxv)))
+        cx = g.sub(p[0], c_frame[0])
+        cy = g.sub(p[1], c_frame[1])
+        r = g.mx(g.sqrt(g.add(g.mul(cx, cx), g.mul(cy, cy))), 1e-4)
+        s = F("_DetailNormalTiling", 1.0) * F("_GlobalTiling", 1.0)
+        a = g.atan2(cy, cx)
+        a_b = g.add(a, g.mul(g.op("LESS_THAN", a, 0.0), 6.2831853))
+        cycles = g.mx(1.0, g.floor(g.add(g.mul(g.mul(r, 6.2831853), s), 0.5)))
+        k = g.div(cycles, 6.2831853)
+        use_b = g.op("LESS_THAN", 1.5707963, g.ab(a))
+        angle = g.lerp(a, a_b, use_b)
+        u = g.add(g.mul(angle, k), F("_DetailNormalOffsetH") * s)
+        v = g.mul(g.add(p[2], F("_DetailNormalOffsetV")), s * F("_DetailNormalVerticalRatio", 1.0))
+        tangent = g.normalize((g.div(g.mul(cy, -1.0), r), g.div(cx, r), 0.0))
+        d = g.dot(tangent, n)
+        tangent = g.normalize(tuple(g.sub(tc, g.mul(nc, d)) for tc, nc in zip(tangent, n)))
+        tangent = (tangent[0], tangent[1], g.add(tangent[2], 1e-4))
+        bitangent = (g.sub(g.mul(n[1], tangent[2]), g.mul(n[2], tangent[1])),
+                     g.sub(g.mul(n[2], tangent[0]), g.mul(n[0], tangent[2])),
+                     g.sub(g.mul(n[0], tangent[1]), g.mul(n[1], tangent[0])))
+        tx, ty, tz = self.unpack(img, u, v)
+        detail = g.normalize(tuple(g.add(g.add(g.mul(tx, tc), g.mul(ty, bc)), g.mul(tz, nc)) for tc, bc, nc in zip(tangent, bitangent, n)))
+        return g.normalize(tuple(g.lerp(dc, nc, top_weight) for dc, nc in zip(detail, n)))
+
+    def uv_normal(self, img):
+        g = self.g
+        F = self.f
+        nt = g.nt
+        uvmap = nt.nodes.new("ShaderNodeUVMap")
+        u, v, _ = g.separate(uvmap.outputs["UV"])
+        tiling = F("_DetailNormalUVTiling", 1.0)
+        uu = g.mul(g.add(u, F("_DetailNormalOffsetH")), tiling)
+        vv = g.mul(g.mul(g.add(v, F("_DetailNormalOffsetV")), tiling), F("_DetailNormalVerticalRatio", 1.0))
+        col, _ = self.sample(img, uu, vv)
+        nm = nt.nodes.new("ShaderNodeNormalMap")
+        nm.space = "TANGENT"
+        nm.inputs["Strength"].default_value = F("_DetailNormalStrength", 1.0)
+        nt.links.new(col, nm.inputs["Color"])
+        return nm.outputs["Normal"]
+
+    def frame_to_world(self, nf, scale):
+        g = self.g
+        ax, bxv, up = self.frame
+        nm = tuple(g.add(g.add(g.mul(ax[i], nf[0]), g.mul(bxv[i], nf[1])), g.mul(up[i], nf[2])) for i in range(3))
+        nm = tuple(g.mul(x, s) for x, s in zip(nm, scale))
+        blender = (g.mul(nm[0], -1.0), g.mul(nm[2], -1.0), nm[1])
+        n = g.nt.nodes.new("ShaderNodeVectorTransform")
+        n.vector_type = "NORMAL"
+        n.convert_from = "OBJECT"
+        n.convert_to = "WORLD"
+        g.nt.links.new(g.combine(blender), n.inputs["Vector"])
+        return g.vec_op("NORMALIZE", n.outputs["Vector"])
+
+    def streak_lines(self, img, p, w):
+        g = self.g
+        F = self.f
+        if img is None:
+            return 0.5
+        sx = F("_NoiseScale", 0.35) * F("_GlobalTiling", 1.0) * F("_StreakTiling", 1.0) * F("_StreakScale", 4.0)
+        sy = sx * 0.25
+        oh, ov = F("_StreakOffsetH"), F("_StreakOffsetV")
+        q = (g.add(p[0], oh), g.add(p[1], oh), g.add(p[2], ov))
+        wx = g.div(w[0], g.mx(g.add(w[0], w[1]), 1e-4))
+        col_x, _ = self.sample(img, g.mul(q[1], sx), g.mul(q[2], sy))
+        col_y, _ = self.sample(img, g.add(g.mul(q[0], sx), 0.43), g.add(g.mul(q[2], sy), 0.29))
+        bx_ = g.separate(col_x)[2]
+        by_ = g.separate(col_y)[2]
+        return g.add(g.mul(bx_, wx), g.mul(by_, g.sub(1.0, wx)))
+
+    def streaks(self, p, w, coverage):
+        g = self.g
+        F = self.f
+        oh, ov = F("_StreakOffsetH"), F("_StreakOffsetV")
+        q = (g.add(p[0], oh), g.add(p[1], oh), g.add(p[2], ov))
+        wx = g.div(w[0], g.mx(g.add(w[0], w[1]), 1e-4))
+        a = self.streak_columns(q[1], q[2], coverage)
+        b = self.streak_columns(g.add(q[0], 31.7), q[2], coverage)
+        return g.add(g.mul(a, wx), g.mul(b, g.sub(1.0, wx)))
+
+    def streak_columns(self, u, h, coverage):
+        g = self.g
+        F = self.f
+        tiling = max(F("_GlobalTiling", 1.0) * F("_StreakTiling", 1.0), 1e-3)
+        group = streak_columns_group()
+        node = g.nt.nodes.new("ShaderNodeGroup")
+        node.node_tree = group
+        g.link(node.inputs["U"], u)
+        g.link(node.inputs["H"], h)
+        g.link(node.inputs["Coverage"], coverage)
+        node.inputs["Spacing"].default_value = max(F("_StreakSpacing", 0.6), 0.01) / tiling
+        length = max(F("_StreakLength", 2.0), 0.01) / tiling
+        node.inputs["Length"].default_value = length
+        node.inputs["Variation"].default_value = F("_StreakLengthVariation", 0.6)
+        node.inputs["Width"].default_value = F("_StreakWidth", 0.35)
+        pixel = -self.pixel_angle if self.pixel_angle < 0 else g.mul(self.view_distance(), self.pixel_angle)
+        g.link(node.inputs["AA"], g.mx(g.div(pixel, max(F("_StreakSpacing", 0.6), 0.01) / tiling), 1e-4))
+        return node.outputs[0]
+
+    def view_distance(self):
+        if getattr(self, "_view_distance", None) is None:
+            camera = self.g.nt.nodes.new("ShaderNodeCameraData")
+            self._view_distance = camera.outputs["View Distance"]
+        return self._view_distance
+
+    def hole_streaks(self, p):
+        g = self.g
+        F = self.f
+        holes = self.desc.get("holes") or []
+        if not holes:
+            return None
+        if F("_UseObjectScale", 1.0) >= 0.5:
+            hs = self.desc.get("holeScale") or {"x": 1.0, "y": 1.0, "z": 1.0}
+            scale = (float(hs["x"]), float(hs["y"]), float(hs["z"]))
+        else:
+            scale = (1.0, 1.0, 1.0)
+        uniform = sum(scale) / 3.0
+        ax, bxv, up = self.frame
+        group = hole_streak_group()
+        pv = g.combine(p)
+        result = 0.0
+        for k, hole in enumerate(holes[:128]):
+            hm = (float(hole["x"]) * scale[0], float(hole["y"]) * scale[1], float(hole["z"]) * scale[2])
+            hf = (sum(a * b for a, b in zip(hm, ax)), sum(a * b for a, b in zip(hm, bxv)), sum(a * b for a, b in zip(hm, up)))
+            width = max(float(hole["w"]) * uniform * F("_HoleStreakWidth", 1.0), 1e-3)
+            rnd = math.sin(k * 12.9898 + 4.1) * 43758.5453
+            rnd = rnd - math.floor(rnd)
+            length = max(F("_HoleStreakLength", 3.0), 0.01) * (1.0 - F("_HoleStreakLengthVariation", 0.5) * rnd)
+            node = g.nt.nodes.new("ShaderNodeGroup")
+            node.node_tree = group
+            g.nt.links.new(pv, node.inputs["P"])
+            node.inputs["Hole"].default_value = hf
+            node.inputs["Width"].default_value = width
+            node.inputs["Length"].default_value = length
+            result = g.mx(result, node.outputs[0])
+        return result
+
+
+def _new_group(name, inputs):
+    group = bpy.data.node_groups.get(name)
+    if group is not None:
+        return group, None
+    group = bpy.data.node_groups.new(name, "ShaderNodeTree")
+    for socket_name, kind in inputs:
+        group.interface.new_socket(socket_name, in_out="INPUT", socket_type=kind)
+    group.interface.new_socket("Value", in_out="OUTPUT", socket_type="NodeSocketFloat")
+    gin = group.nodes.new("NodeGroupInput")
+    gout = group.nodes.new("NodeGroupOutput")
+    return group, (gin, gout)
+
+
+def streak_columns_group():
+    group, io = _new_group("NI_StreakColumns", [(n, "NodeSocketFloat") for n in ("U", "H", "Coverage", "Spacing", "Length", "Variation", "Width", "AA")])
+    if io is None:
+        return group
+    gin, gout = io
+    g = ShaderGraph(group)
+    i = {s.name: s for s in gin.outputs}
+    period = g.mul(i["Length"], 1.5)
+    x = g.div(i["U"], i["Spacing"])
+    cx = g.floor(x)
+    fx = g.sub(x, cx)
+    aa = i["AA"]
+    cy = g.floor(g.div(i["H"], period))
+    result = 0.0
+    for j in (0.0, 1.0):
+        cell_y = g.add(cy, j)
+        px = g.add(cx, 17.0)
+        py = g.add(cell_y, 59.0)
+        p4 = [g.fract(g.mul(px, 0.1031)), g.fract(g.mul(py, 0.1030)), g.fract(g.mul(px, 0.0973)), g.fract(g.mul(py, 0.1099))]
+        wzxy = [p4[3], p4[2], p4[0], p4[1]]
+        d = g.dot(p4, [g.add(c, 33.33) for c in wzxy])
+        p4 = [g.add(c, d) for c in p4]
+        xxyz = [p4[0], p4[0], p4[1], p4[2]]
+        yzzw = [p4[1], p4[2], p4[2], p4[3]]
+        zywx = [p4[2], p4[1], p4[3], p4[0]]
+        r = [g.fract(g.mul(g.add(a, b), c)) for a, b, c in zip(xxyz, yzzw, zywx)]
+        present = g.step(r[0], i["Coverage"])
+        top = g.mul(g.add(cell_y, r[1]), period)
+        length_k = g.mul(i["Length"], g.sub(1.0, g.mul(i["Variation"], r[2])))
+        t = g.div(g.sub(top, i["H"]), length_k)
+        vertical = g.mul(g.smooth(0.0, 0.04, t), g.pw(g.sat(g.sub(1.0, t)), 1.5))
+        width = g.mul(g.mul(i["Width"], g.lerp(0.5, 1.0, r[3])), g.lerp(1.0, 0.45, g.sat(t)))
+        center = g.add(0.5, g.mul(g.sub(g.fract(g.mul(r[3], 7.31)), 0.5), g.sub(1.0, width)))
+        half = g.mul(width, 0.5)
+        horizontal = g.sub(1.0, g.smooth(g.sub(g.mul(half, 0.35), aa), g.add(half, aa), g.ab(g.sub(fx, center))))
+        strength = g.lerp(0.45, 1.0, g.fract(g.mul(r[0], 13.7)))
+        result = g.mx(result, g.mul(g.mul(g.mul(present, vertical), horizontal), strength))
+    group.links.new(result, gout.inputs[0])
+    return group
+
+
+def hole_streak_group():
+    group, io = _new_group("NI_HoleStreak", [("P", "NodeSocketVector"), ("Hole", "NodeSocketVector"), ("Width", "NodeSocketFloat"), ("Length", "NodeSocketFloat")])
+    if io is None:
+        return group
+    gin, gout = io
+    g = ShaderGraph(group)
+    i = {s.name: s for s in gin.outputs}
+    px, py, pz = g.separate(i["P"])
+    hx, hy, hz = g.separate(i["Hole"])
+    width = i["Width"]
+    drop = g.sub(hz, pz)
+    t = g.sat(g.div(drop, i["Length"]))
+    dx = g.sub(px, hx)
+    dy = g.sub(py, hy)
+    dist = g.sqrt(g.add(g.mul(dx, dx), g.mul(dy, dy)))
+    half = g.mul(g.mul(width, 0.5), g.lerp(1.0, 0.4, t))
+    horizontal = g.sub(1.0, g.smooth(g.mul(half, 0.35), half, dist))
+    vertical = g.mul(g.smooth(g.mul(width, -0.3), 0.0, drop), g.pw(g.sub(1.0, t), 1.3))
+    group.links.new(g.mul(horizontal, vertical), gout.inputs[0])
+    return group
+
+
+def setup_procedural_materials(descs, imported, cam_cfg, out_cfg):
+    if not descs:
+        return
+    height = max(int(out_cfg.get("height", 1080)), 1)
+    if cam_cfg.get("orthographic"):
+        pixel_angle = -2.0 * float(cam_cfg.get("orthographicSize", 5.0)) / height
+    else:
+        pixel_angle = 2.0 * math.tan(math.radians(float(cam_cfg.get("fieldOfView", 60.0))) * 0.5) / height
+    by_name = {d["name"]: d for d in descs}
+    users = {}
+    for o in imported:
+        if o.type != "MESH":
+            continue
+        for slot in o.material_slots:
+            m = slot.material
+            if m is None:
+                continue
+            key = next((k for k in by_name if m.name == k or m.name.startswith(k + ".")), None)
+            if key is not None:
+                users.setdefault(m, (key, []))[1].append(o)
+    for m, (key, objects) in users.items():
+        desc = by_name[key]
+        color_layer = None
+        uv1_layer = None
+        for o in objects:
+            mesh = o.data
+            if len(mesh.color_attributes) > 0:
+                color_layer = mesh.color_attributes[0].name
+            if len(mesh.uv_layers) > 1:
+                uv1_layer = mesh.uv_layers[1].name
+        if color_layer:
+            for o in objects:
+                mesh = o.data
+                if color_layer not in mesh.color_attributes:
+                    attr = mesh.color_attributes.new(color_layer, "BYTE_COLOR", "CORNER")
+                    for c in attr.data:
+                        c.color = (1.0, 1.0, 1.0, 1.0)
+        m.use_nodes = True
+        NiProcedural(m, desc, color_layer, uv1_layer, pixel_angle).build()
+        m.name = desc.get("source") or m.name
+        log(f"Matériau procédural recréé : {m.name} ({len(m.node_tree.nodes)} nœuds, {len(objects)} objets)")
+
+
 def main():
     argv = sys.argv
     if "--" not in argv:
@@ -659,6 +1435,7 @@ def main():
     progress(0.0, "Import de la scène dans Blender…")
     imported, tris = import_gltf(job["gltfPath"])
     log(f"Scène importée : {len(imported)} objets, {tris} triangles ({time.time() - t0:.1f} s)")
+    setup_procedural_materials(job.get("procedural", []), imported, job["camera"], job["output"])
 
     progress(0.6, "Préparation de la scène…")
     setup_camera(scene, job["camera"], job["output"])

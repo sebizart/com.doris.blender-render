@@ -91,6 +91,7 @@ namespace Doris.BlenderRender
                 result.triangleCount = proxies.TriangleCount;
                 if (proxies.ObjectCount == 0)
                     return Fail(result, "Aucun objet visible à rendre.");
+                var procedural = proxies.Procedural.Describe(tempDir, result.warnings);
                 token.ThrowIfCancellationRequested();
 
                 SetProgress(0.05f, $"Export glTF de {proxies.ObjectCount} objets ({proxies.TriangleCount:N0} triangles)…");
@@ -128,6 +129,7 @@ namespace Doris.BlenderRender
                     lights = RenderEnvironmentCollector.DescribeLights(cam, s),
                     world = RenderEnvironmentCollector.DescribeWorld(cam, s, tempDir, result.warnings),
                     sea = RenderEnvironmentCollector.DescribeSea(cam, s),
+                    procedural = procedural,
                 };
                 job.output.exposure += RenderEnvironmentCollector.PipelineExposure(job.lights);
                 foreach (var w in result.warnings)
